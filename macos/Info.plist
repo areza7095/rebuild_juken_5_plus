@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      File MERGE untuk xtool (xtool.yml -> infoPath): hanya key yang mau
+      ditambahkan/di-override di atas Info.plist bawaan xtool.
+    -->
+    <key>CFBundleDisplayName</key>
+    <string>Juken 5 Plus</string>
+
+    <!-- macOS 11+: wajib utk akses Bluetooth (IOBluetooth RFCOMM) -->
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Aplikasi perlu Bluetooth untuk tersambung ke modul BT ECU Juken (SPP).</string>
+    <key>NSBluetoothUsageDescription</key>
+    <string>Aplikasi perlu Bluetooth untuk tersambung ke modul BT ECU Juken (SPP).</string>
+
+    <!-- WiFi TCP ke ECU (192.168.2.6) -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Aplikasi perlu akses jaringan lokal untuk tersambung ke ECU Juken melalui WiFi.</string>
+</dict>
+</plist>

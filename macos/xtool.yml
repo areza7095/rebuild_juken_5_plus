@@ -1,0 +1,8 @@
+# Konfigurasi xtool — https://github.com/xtool-org/xtool (lihat macos/README.md)
+# Catatan: build app macOS butuh xtool 2.0 (beta, dukungan "compiling macOS apps").
+# Konfigurasi ini disamakan dengan gaya ios/xtool.yml.
+version: 1
+bundleID: id.arvoid.juken5plus
+product: JukenMac
+# Key merge Info.plist (xtool membuat Info.plist bawaan lalu menggabung file ini)
+infoPath: Info.plist
