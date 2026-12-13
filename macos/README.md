@@ -30,6 +30,7 @@ macos/
 │   │   ├── CalParser.swift        # cal_t 1012 B: identitas ECU + ecu_pt
 │   │   ├── MapRowFrames.swift     # frame tulis baris 2601/2602/2603/2605 + diff
 │   │   ├── ParamModel.swift       # Fase 3: 124 field 4 struct + frame 36xx + diff
+│   │   ├── AfrHistory.swift       # ring buffer riwayat AFR utk grafik Live
 │   │   └── CommandQueue.swift     # korelasi request→balasan + retry (spec §5.1, §6.4)
 │   ├── JukenTransport/      # TIDAK tahu protokol — hanya pipa byte (BytePipe)
 │   │   ├── BytePipe.swift
@@ -45,7 +46,7 @@ macos/
 │       ├── ConnectScreen / LiveScreen / ConsoleScreen.swift
 │       ├── MapScreen.swift           # Fase 2: baca/tulis peta + grid heatmap 21×61
 │       └── ParamScreen.swift         # Fase 3: 124 parameter + edit 10 field + verifikasi
-└── Tests/JukenCoreTests/    # 97 test: 40 golden + 17 bulk/queue + 20 map/cal + 20 param
+└── Tests/JukenCoreTests/    # 102 test: 40 golden + 17 bulk/queue + 20 map/cal + 20 param + 5 afr
 ```
 
 ## Desain (NomadKit, versi macOS)
@@ -62,7 +63,7 @@ macos/
 
 ```bash
 cd macos
-swift test          # 97 unit test (tanpa hardware)
+swift test          # 102 unit test (tanpa hardware)
 swift run JukenMac  # dev cepat — window SwiftUI
 ```
 
@@ -91,7 +92,8 @@ di-gate `#if os(macOS)` sehingga build Linux tetap hijau.
 1. **Transport mana pun** → Connect. Watch log Console:
    - `TX 1B00` → `RX 1B01` (handshake),
    - `TX 1617` → `TX 160A` tiap 500 ms → `RX A603;…` (live streaming).
-2. Tab **Live**: dial RPM bergerak, kartu TPS/AFR/MAP/EOT terisi, "data 0 dtk lalu".
+2. Tab **Live**: dial RPM bergerak, kartu TPS/AFR/MAP/EOT terisi, "data 0 dtk lalu",
+   + **grafik riwayat AFR 60 dtk** (zona band Rich/Ideal/Lean/Too lean + legenda teks).
 3. Tab **Console**: kirim `160B` → live berhenti (A603 hilang); `160A` → jalan lagi.
 4. Cabut kunci/kabel → status **Reconnect** dengan backoff 2/5/10/30 s, lalu kembali live.
 

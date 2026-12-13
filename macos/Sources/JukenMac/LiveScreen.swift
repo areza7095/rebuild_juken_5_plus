@@ -63,6 +63,8 @@ struct LiveScreen: View {
                             statusStrip(t)
                         }
                     }
+
+                    AfrHistoryChart(history: vm.afrHistory)
                 }
             }
             .padding(18)

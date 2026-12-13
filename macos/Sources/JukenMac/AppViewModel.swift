@@ -197,6 +197,9 @@ final class AppViewModel: ObservableObject {
     /// Hasil verifikasi terakhir: diff edit vs baca ulang cal_t.
     @Published var paramDiffs: [ParamDiff] = []
 
+    // riwayat AFR utk grafik Live (60 dtk terakhir, tick 250 ms)
+    @Published var afrHistory = AfrHistory()
+
     // ------------------------------------------------------------- internal
     private var pipe: BytePipe?
     private let splitter = LineSplitter()
@@ -249,6 +252,7 @@ final class AppViewModel: ObservableObject {
         reconnectAttempt = 0
         manualDisconnect = false
         telemetry = nil
+        afrHistory.removeAll()
         errorMessage = nil
         resetMapState()
         resetParamState()
@@ -405,6 +409,7 @@ final class AppViewModel: ObservableObject {
             if reply.isTelemetry, let t = TelemetryParser.parse(line) {
                 telemetry = t
                 telemetryAtMs = now
+                afrHistory.append(AfrPoint(timeMs: now, value: t.afrRaw))
             }
         }
         if session.connected { syncStatus() }

@@ -388,4 +388,200 @@ enum AfrBand {
         }
     }
 }
+
+// MARK: - Grafik riwayat AFR (Live)
+
+/// Grafik riwayat AFR 60 detik terakhir — Canvas kustom:
+/// zona band (Rich/Ideal/Lean/Too lean) sebagai latar, garis nilai Ocean,
+/// titik terakhir, label sumbu, dan legenda teks (bukan warna saja).
+struct AfrHistoryChart: View {
+    let history: AfrHistory
+    @Environment(\.colorScheme) private var scheme
+
+    private var dark: Bool { scheme == .dark }
+
+    /// Window tampilan: 60 detik terakhir (sumbu X relatif titik terakhir).
+    private let windowMs: Double = 60_000
+    /// Rentang Y tetap 9…15 — sejajar band app resmi, stabil antar waktu.
+    private let yMin = 9.0
+    private let yMax = 15.0
+    /// Lebar kolom label sumbu-Y di kiri area plot.
+    private let labelW: CGFloat = 28
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label("Riwayat AFR", systemImage: "chart.xyaxis.line")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppPalette.onSurface(dark))
+                Text("60 dtk terakhir · sampel ±250 ms")
+                    .font(.caption)
+                    .foregroundStyle(AppPalette.onSurfaceMuted(dark))
+                Spacer(minLength: 8)
+                legend
+            }
+
+            if history.points.isEmpty {
+                Text("Menunggu data AFR… (grafik terisi saat streaming)")
+                    .font(.subheadline)
+                    .foregroundStyle(AppPalette.onSurfaceMuted(dark))
+                    .frame(maxWidth: .infinity, minHeight: 96, alignment: .center)
+            } else {
+                Canvas { context, size in
+                    draw(in: &context, size: size)
+                }
+                .frame(height: 96)
+                HStack {
+                    Text("−60 dtk")
+                    Spacer()
+                    Text("sekarang")
+                }
+                .font(.caption2)
+                .foregroundStyle(AppPalette.onSurfaceMuted(dark))
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppPalette.surface(dark))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(AppPalette.outline(dark), lineWidth: 1)
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Grafik riwayat AFR 60 detik terakhir")
+        .accessibilityValue(accessibilityText)
+    }
+
+    // -------------------------------------------------------------- legenda
+
+    private var legend: some View {
+        HStack(spacing: 8) {
+            legendItem(AfrBand.color(0, dark: dark), "Rich <12")
+            legendItem(AfrBand.color(3, dark: dark), "Ideal 12–13")
+            legendItem(AfrBand.color(4, dark: dark), "Lean 13–14")
+            legendItem(AfrBand.color(5, dark: dark), "Too lean ≥14")
+        }
+    }
+
+    private func legendItem(_ color: Color, _ label: String) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(AppPalette.onSurfaceMuted(dark))
+        }
+    }
+
+    private var accessibilityText: String {
+        guard let last = history.last else { return "belum ada data" }
+        let band = Int(last.value) - 9
+        return String(format: "AFR terkini %.2f, band %@",
+                      last.value, AfrBand.label(band))
+    }
+
+    // --------------------------------------------------------------- gambar
+
+    /// Zona band: [9,12) biru Rich, [12,13) hijau Ideal,
+    /// [13,14) kuning Lean, [14,15] merah Too lean (sesuai (int)AFR−9).
+    private var zones: [(Double, Double, Color)] {
+        [
+            (9, 12, AfrBand.color(0, dark: dark)),
+            (12, 13, AfrBand.color(3, dark: dark)),
+            (13, 14, AfrBand.color(4, dark: dark)),
+            (14, 15, AfrBand.color(5, dark: dark)),
+        ]
+    }
+
+    /// Nilai → koordinat Y (di-clamp ke rentang tampilan).
+    private func y(_ value: Double, _ plot: CGRect) -> CGFloat {
+        let v = min(max(value, yMin), yMax)
+        let ratio = (v - yMin) / (yMax - yMin)
+        return plot.maxY - CGFloat(ratio) * plot.height
+    }
+
+    private func draw(in context: inout GraphicsContext, size: CGSize) {
+        let plot = CGRect(
+            x: labelW, y: 0,
+            width: max(1, size.width - labelW), height: size.height
+        )
+
+        // (1) latar zona band
+        for (lo, hi, color) in zones {
+            let top = y(hi, plot)
+            let bottom = y(lo, plot)
+            context.fill(
+                Path(CGRect(x: plot.minX, y: top, width: plot.width, height: bottom - top)),
+                with: .color(color.opacity(dark ? 0.20 : 0.10))
+            )
+        }
+
+        // (2) garis pemisah zona + label sumbu-Y (kolom kiri, di luar zona)
+        for v in [12.0, 13.0, 14.0] {
+            let yy = y(v, plot)
+            var sep = Path()
+            sep.move(to: CGPoint(x: plot.minX, y: yy))
+            sep.addLine(to: CGPoint(x: plot.maxX, y: yy))
+            context.stroke(sep, with: .color(AppPalette.outline(dark).opacity(0.5)),
+                           lineWidth: 0.5)
+        }
+        for v in [15.0, 13.0, 11.0, 9.0] {
+            context.draw(
+                Text(String(format: "%.0f", v))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(AppPalette.onSurfaceMuted(dark)),
+                at: CGPoint(x: labelW - 6, y: y(v, plot)),
+                anchor: .trailing
+            )
+        }
+
+        // (3) garis + area riwayat
+        guard let last = history.points.last else { return }
+        let t1 = Double(last.timeMs)
+        let t0 = t1 - windowMs
+        func xOf(_ p: AfrPoint) -> CGFloat {
+            let ratio = (Double(p.timeMs) - t0) / windowMs
+            return plot.minX + CGFloat(min(max(ratio, 0), 1)) * plot.width
+        }
+
+        var line = Path()
+        var area = Path()
+        var started = false
+        for p in history.points {
+            let pt = CGPoint(x: xOf(p), y: y(p.value, plot))
+            if !started {
+                line.move(to: pt)
+                area.move(to: CGPoint(x: pt.x, y: plot.maxY))
+                area.addLine(to: pt)
+                started = true
+            } else {
+                line.addLine(to: pt)
+                area.addLine(to: pt)
+            }
+        }
+        area.addLine(to: CGPoint(x: xOf(last), y: plot.maxY))
+        area.closeSubpath()
+
+        let lineColor = AppPalette.info(dark)
+        context.fill(
+            area,
+            with: .linearGradient(
+                Gradient(colors: [lineColor.opacity(0.28), lineColor.opacity(0.02)]),
+                startPoint: CGPoint(x: 0, y: plot.minY),
+                endPoint: CGPoint(x: 0, y: plot.maxY)
+            )
+        )
+        context.stroke(
+            line,
+            with: .color(lineColor),
+            style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+        )
+
+        // (4) titik terakhir (isi solid + ring kontras)
+        let lp = CGPoint(x: xOf(last), y: y(last.value, plot))
+        let dot = Path(ellipseIn: CGRect(x: lp.x - 4, y: lp.y - 4, width: 8, height: 8))
+        context.fill(dot, with: .color(lineColor))
+        context.stroke(dot, with: .color(AppPalette.surface(dark)), lineWidth: 1.5)
+    }
+}
 #endif
