@@ -8,7 +8,7 @@ import JukenTransport
 
 enum SidebarRoute: String, CaseIterable, Identifiable {
     case connect, live, console
-    // Fase 2-4 (roadmap): map, params, logger
+    // rute: map (Fase 2), params (Fase 3), logger (Fase 4 — roadmap)
     case map, params, logger
 
     var id: String { rawValue }
@@ -35,11 +35,12 @@ enum SidebarRoute: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Fase 1 menyediakan connect/live/console; Fase 2 menambah map; sisanya roadmap.
+    /// Fase 1 menyediakan connect/live/console; Fase 2 menambah map;
+    /// Fase 3 menambah parameter; logger masih roadmap.
     var available: Bool {
         switch self {
-        case .connect, .live, .console, .map: true
-        case .params, .logger: false
+        case .connect, .live, .console, .map, .params: true
+        case .logger: false
         }
     }
 }
@@ -92,6 +93,32 @@ struct MapReadState: Equatable {
 struct MapCellSel: Equatable, Sendable {
     let row: Int
     let col: Int
+}
+
+/// Fase pembacaan parameter (cal_t saja — tanpa peta).
+enum ParamPhase: Equatable {
+    case idle, reading, done, failed
+}
+
+/// Status baca parameter + hasilnya: `1501` → `#B1#` + 1012 byte cal_t,
+/// lalu 124 field non-reserve di 4 struct diekstrak (ParamParser).
+struct ParamReadState: Equatable {
+    var phase: ParamPhase = .idle
+    var error: String?
+    var values: [String: Int] = [:]
+    var readAtMs: Int64 = 0
+
+    var isRunning: Bool { phase == .reading }
+    var hasValues: Bool { !values.isEmpty }
+
+    var phaseLabel: String {
+        switch phase {
+        case .idle: "Belum ada pembacaan"
+        case .reading: "Membaca cal_t (1501)…"
+        case .done: "Parameter terbaca"
+        case .failed: "Gagal"
+        }
+    }
 }
 
 enum TransportKind: String, CaseIterable, Identifiable {
@@ -163,6 +190,13 @@ final class AppViewModel: ObservableObject {
     @Published var selectedTable: MapTableId = .fuelBase
     @Published var selectedCell: MapCellSel?
 
+    // parameter (Fase 3)
+    @Published var paramState = ParamReadState()
+    /// Edit buffer: `field.id` → nilai baru (hanya field ber-`opcode` SAVE_*).
+    @Published var paramEdits: [String: Int] = [:]
+    /// Hasil verifikasi terakhir: diff edit vs baca ulang cal_t.
+    @Published var paramDiffs: [ParamDiff] = []
+
     // ------------------------------------------------------------- internal
     private var pipe: BytePipe?
     private let splitter = LineSplitter()
@@ -175,6 +209,10 @@ final class AppViewModel: ObservableObject {
     private var mapReadActive = false
     private var mapReadSeq = 0
     private var mapAutoReadDone = false
+
+    // parameter (Fase 3)
+    private var paramReadActive = false
+    private var paramReadSeq = 0
 
     private var tickTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -213,6 +251,7 @@ final class AppViewModel: ObservableObject {
         telemetry = nil
         errorMessage = nil
         resetMapState()
+        resetParamState()
 
         guard let pipe = makePipe() else { return }
         self.pipe = pipe
@@ -372,7 +411,8 @@ final class AppViewModel: ObservableObject {
         if !txs.isEmpty { sendFrames(txs) }
 
         // AUTO-READ sekali per sesi, begitu streaming (A603 pertama) — port Android.
-        if !mapAutoReadDone, !mapReadActive, session.state == .streaming {
+        // Ditunda bila sesi parameter sedang berjalan (flag belum di-set ulang).
+        if !mapAutoReadDone, !mapReadActive, !paramReadActive, session.state == .streaming {
             mapAutoReadDone = true
             appendLog(.info, "Streaming aktif — baca peta otomatis (cal + map)")
             requestMapRead()
@@ -490,6 +530,16 @@ final class AppViewModel: ObservableObject {
         selectedCell = nil
     }
 
+    /// Reset seluruh state parameter (connect/disconnect — data lama jangan nyangkut).
+    private func resetParamState() {
+        cancelBulkWaiters()
+        paramReadSeq += 1      // batalkan sesi baca yang sedang berjalan
+        paramReadActive = false
+        paramState = ParamReadState()
+        paramEdits = [:]
+        paramDiffs = []
+    }
+
     /// Lepas penunggu async agar tidak menggantung saat koneksi putus.
     private func cancelBulkWaiters() {
         bulkReceiver.cancel()
@@ -504,6 +554,10 @@ final class AppViewModel: ObservableObject {
             return
         }
         guard !mapReadActive else { return }
+        guard !paramReadActive else {
+            appendLog(.info, "Baca parameter masih berjalan — tunggu selesai dulu")
+            return
+        }
         startMapRead()
     }
 
@@ -663,6 +717,172 @@ final class AppViewModel: ObservableObject {
         sendFrames(session.requestLive(nowMs: nowMs()))
         syncStatus()
         appendLog(.info, "Kembali ke mode live…")
+    }
+
+    // ----------------------------------------------------------- parameter
+
+    /// Mulai sesi baca parameter (cal_t saja — tanpa peta; sekali jalan).
+    func requestParamRead() {
+        guard isConnected else {
+            appendLog(.info, "Tidak tersambung — baca parameter butuh koneksi")
+            return
+        }
+        guard !paramReadActive else { return }
+        guard !mapReadActive else {
+            appendLog(.info, "Baca peta masih berjalan — tunggu selesai dulu")
+            return
+        }
+        startParamRead()
+    }
+
+    private func startParamRead() {
+        paramReadActive = true
+        paramReadSeq += 1
+        let seq = paramReadSeq
+        Task { @MainActor [weak self] in
+            await self?.runParamRead(seq: seq)
+            // hanya task SESI TERAKHIR yang boleh melepas flag
+            guard let self, self.paramReadSeq == seq else { return }
+            self.paramReadActive = false
+        }
+    }
+
+    /// Alur baca parameter: keluar live (160B) + drain → TX `1501` →
+    /// `#B1#` + 1012 byte cal_t → `ParamParser.readAll` (124 field) →
+    /// kembali live. Edit/diff lama dibuang — hasil baca baru jadi acuan.
+    private func runParamRead(seq: Int) async {
+        let wasLive = session.state == .streaming || session.state == .liveRequested
+        paramState = ParamReadState(phase: .reading)
+        paramDiffs = []
+        if wasLive {
+            sendFrames(session.stopLive(nowMs: nowMs()))
+            syncStatus()
+            try? await Task.sleep(nanoseconds: 400_000_000)  // drain sisa frame live
+        }
+        guard paramReadSeq == seq else { return }
+
+        appendLog(.info, "Minta cal_t utk parameter (1501)…")
+        guard let calBytes = await requestBulk(.cal, command: Opcodes.BulkCommand.REQ_PARAM) else {
+            guard paramReadSeq == seq else { return }
+            failParamRead("Timeout / koneksi terputus — ECU tidak kirim cal_t (1012 byte)")
+            resumeLive(wasLive)
+            return
+        }
+        guard paramReadSeq == seq else { return }
+
+        let values = ParamParser.readAll(calBytes)
+        guard !values.isEmpty else {
+            failParamRead("cal_t tidak valid (\(calBytes.count) byte)")
+            resumeLive(wasLive)
+            return
+        }
+        paramState = ParamReadState(phase: .done, values: values, readAtMs: nowMs())
+        paramEdits = [:]
+        appendLog(.info, "Parameter terbaca: \(values.count) field")
+        resumeLive(wasLive)
+    }
+
+    private func failParamRead(_ message: String) {
+        paramState.phase = .failed
+        paramState.error = message
+        appendLog(.info, "Baca parameter gagal: \(message)")
+    }
+
+    /// Buang semua edit parameter — kembali ke kondisi hasil baca.
+    func discardParamEdits() {
+        guard !paramEdits.isEmpty else { return }
+        paramEdits = [:]
+        appendLog(.info, "Edit parameter dibuang")
+    }
+
+    /// Tulis parameter yang diedit ke ECU (`36xx;value` — format BELUM
+    /// terverifikasi, lihat `ParamWriteFrames`), lalu baca ulang cal_t dan
+    /// tampilkan diff verifikasi per field.
+    func writeParamsToEcu() {
+        guard isConnected else {
+            appendLog(.info, "Belum tersambung — tulis dibatalkan")
+            return
+        }
+        guard !paramReadActive, !mapReadActive else {
+            appendLog(.info, "Masih ada sesi baca berjalan — tunggu selesai dulu")
+            return
+        }
+        guard paramState.hasValues else {
+            appendLog(.info, "Belum ada parameter terbaca — baca dulu sebelum tulis")
+            return
+        }
+        guard !paramEdits.isEmpty else {
+            appendLog(.info, "Tidak ada perubahan parameter untuk ditulis")
+            return
+        }
+
+        let before = paramState.values
+        var frames: [String] = []
+        var sent: [String: Int] = [:]
+        for f in ParamCatalog.editable {          // urut katalog — deterministik
+            guard let raw = paramEdits[f.id] else { continue }
+            // clamp dulu supaya nilai yang DIKIRIM = nilai yang diverifikasi
+            let v = f.range.map { min(max(raw, $0.lowerBound), $0.upperBound) } ?? raw
+            guard let line = ParamWriteFrames.frame(f, value: v) else { continue }
+            frames.append(line)
+            sent[f.id] = v
+        }
+        guard !frames.isEmpty else {
+            appendLog(.info, "Tidak ada parameter valid untuk ditulis")
+            return
+        }
+
+        sendFrames(frames)
+        appendLog(.info, "Tulis \(frames.count) parameter (36xx — belum terverifikasi)…")
+
+        paramReadActive = true
+        paramReadSeq += 1
+        let seq = paramReadSeq
+        Task { @MainActor [weak self] in
+            // beri waktu ECU memproses frame sebelum baca ulang
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self else { return }
+            if self.paramReadSeq == seq, self.isConnected {
+                await self.verifyParamWrite(seq: seq, before: before, edits: sent)
+            }
+            if self.paramReadSeq == seq { self.paramReadActive = false }
+        }
+    }
+
+    /// Baca ulang cal_t lalu bandingkan dengan nilai yang dikirim (diff).
+    private func verifyParamWrite(seq: Int, before: [String: Int], edits: [String: Int]) async {
+        let wasLive = session.state == .streaming || session.state == .liveRequested
+        if wasLive {
+            sendFrames(session.stopLive(nowMs: nowMs()))
+            syncStatus()
+            try? await Task.sleep(nanoseconds: 400_000_000)
+        }
+        guard paramReadSeq == seq else { return }
+
+        paramState.phase = .reading           // values lama tetap tampil di UI
+        appendLog(.info, "Verifikasi parameter: baca ulang cal_t (1501)…")
+        guard let calBytes = await requestBulk(.cal, command: Opcodes.BulkCommand.REQ_PARAM) else {
+            guard paramReadSeq == seq else { return }
+            paramState.phase = .failed
+            paramState.error = "Gagal verifikasi — baca ulang cal_t timeout; nilai ECU tidak diketahui"
+            appendLog(.info, "Verifikasi parameter gagal: timeout cal_t")
+            resumeLive(wasLive)
+            return
+        }
+        guard paramReadSeq == seq else { return }
+
+        let after = ParamParser.readAll(calBytes)
+        paramState = ParamReadState(
+            phase: after.isEmpty ? .failed : .done,
+            error: after.isEmpty ? "cal_t tidak valid saat verifikasi" : nil,
+            values: after.isEmpty ? before : after,
+            readAtMs: nowMs()
+        )
+        paramDiffs = ParamVerifier.diff(before: before, edits: edits, after: after)
+        paramEdits = [:]
+        let ok = paramDiffs.filter(\.isOk).count
+        appendLog(.info, "Verifikasi parameter: \(ok)/\(paramDiffs.count) cocok dengan ECU")
+        resumeLive(wasLive)
     }
 
     // ------------------------------------------------------------ tulis peta

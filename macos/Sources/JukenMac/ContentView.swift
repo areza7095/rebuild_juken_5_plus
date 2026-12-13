@@ -56,7 +56,8 @@ struct ContentView: View {
         case .live: LiveScreen(vm: vm)
         case .console: ConsoleScreen(vm: vm)
         case .map: MapScreen(vm: vm)
-        case .params, .logger: ComingSoon(route: vm.route)
+        case .params: ParamScreen(vm: vm)
+        case .logger: ComingSoon(route: vm.route)
         }
     }
 }

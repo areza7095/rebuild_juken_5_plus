@@ -29,6 +29,7 @@ macos/
 │   │   ├── MapModel.swift         # coreJ6_t: 5 tabel 21×61 + serialisasi round-trip
 │   │   ├── CalParser.swift        # cal_t 1012 B: identitas ECU + ecu_pt
 │   │   ├── MapRowFrames.swift     # frame tulis baris 2601/2602/2603/2605 + diff
+│   │   ├── ParamModel.swift       # Fase 3: 124 field 4 struct + frame 36xx + diff
 │   │   └── CommandQueue.swift     # korelasi request→balasan + retry (spec §5.1, §6.4)
 │   ├── JukenTransport/      # TIDAK tahu protokol — hanya pipa byte (BytePipe)
 │   │   ├── BytePipe.swift
@@ -42,8 +43,9 @@ macos/
 │       ├── Components.swift          # StatusCard/Pill, Skeleton, MetricCard, DialGauge
 │       ├── ContentView.swift         # NavigationSplitView + toolbar + menu
 │       ├── ConnectScreen / LiveScreen / ConsoleScreen.swift
-│       └── MapScreen.swift           # Fase 2: baca/tulis peta + grid heatmap 21×61
-└── Tests/JukenCoreTests/    # 77 test: 40 golden + 17 bulk/queue + 20 map/cal
+│       ├── MapScreen.swift           # Fase 2: baca/tulis peta + grid heatmap 21×61
+│       └── ParamScreen.swift         # Fase 3: 124 parameter + edit 10 field + verifikasi
+└── Tests/JukenCoreTests/    # 97 test: 40 golden + 17 bulk/queue + 20 map/cal + 20 param
 ```
 
 ## Desain (NomadKit, versi macOS)
@@ -60,7 +62,7 @@ macos/
 
 ```bash
 cd macos
-swift test          # 77 unit test (tanpa hardware)
+swift test          # 97 unit test (tanpa hardware)
 swift run JukenMac  # dev cepat — window SwiftUI
 ```
 
@@ -116,6 +118,30 @@ Sesi baca berjalan **otomatis sekali** saat pertama masuk streaming (log:
 > hasil baca-ulang + CRC setelah tulis pertama kali. `FuelCorTB1` tidak punya
 > opcode tulis (read-only, sama dgn app resmi).
 
+## Fase 3 — parameter (baca + tulis terverifikasi)
+
+Tab **Parameter** (sidebar) menampilkan **124 field non-reserve** dari 4 struct
+dalam `cal_t` (base: `ecu_pt`@578, `appl_t`@898, `Bike_ft`@962, `engine_pt`@992):
+
+1. **Baca Parameter** → `TX 1501` → `#B1#` + 1012 byte (tanpa peta/CRC) →
+   seluruh field terisi + status "124/124 field" per grup.
+2. **Cari** (label/nama field) + **filter struct** (`ecu_pt`/`appl_t`/`Bike_ft`/
+   `engine_pt`); satuan tampil (rpm, °C, °) — nilai mentah little-endian
+   (u8/u16/i16, signed sesuai `opcodes.json`).
+3. **Edit** hanya 10 field ber-opcode `SAVE_*` (ditandai ikon pensil +
+   "bisa diedit"): TPS min/max (`3612`/`3613`), limiter (`3605`), VVA (`3617`),
+   suhu kipas (`361A`), idle (`360F`), shift light (`361D`), warm-up (`360E`),
+   fuel start (`360D`), dwell (`360A`) — divalidasi rentang per field.
+4. **Tulis ke ECU** → konfirmasi → frame `36xx;<value>` per field → baca ulang
+   `1501` → **kartu Hasil Verifikasi**: diff per field (lama → dikirim vs
+   nilai ECU) dengan status ikon + teks "cocok / tidak cocok".
+
+> ⚠️ **Format tulis BELUM terverifikasi**: satu-satunya frame `36xx` yang
+> terdokumentasi di spec (§10.7) adalah `360C;<a>;<b>;<c>` (SAVE_TPS_RATE).
+> Format `36xx;<value>` untuk 10 opcode di atas adalah asumsi simetris —
+> UI selalu menampilkan caveat ini, dan verifikasi baca-ulang cal_t wajib
+> sebelum nilai dianggap tersimpan.
+
 ### Catatan transport
 
 - **Bluetooth**: modul BT ECU = SPP classic → wajib **pair dulu** di System Settings →
@@ -137,6 +163,8 @@ Sesi baca berjalan **otomatis sekali** saat pertama masuk streaming (log:
 
 - **Fase 2 (SELESAI)** — Map: bulk `#B1#`(cal 1012) / `#B2#`(map 10248) via `1501`/`1502`,
   verifikasi CRC `9500`, editor grid 21 TPS × 61 RPM, tulis baris `260x`.
-- **Fase 3** — Parameter editor (`ecu_pt`/`appl_t`/`Bike_ft`/`engine_pt`, write `0x36xx`).
+- **Fase 3 (SELESAI)** — Parameter: baca `1501` → 124 field non-reserve di 4 struct,
+  pencarian + satuan, edit 10 field ber-opcode `SAVE_*` (`36xx;value` — **belum
+  terverifikasi**), verifikasi diff baca ulang cal_t.
 - **Fase 4** — Data logger: mode `150d;1` (460800 baud), bulk `#B3#` (record 28 B),
   viewer tabel/chart, export CSV.
