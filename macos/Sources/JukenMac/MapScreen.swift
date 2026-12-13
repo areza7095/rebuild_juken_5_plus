@@ -232,7 +232,7 @@ struct MapScreen: View {
     private var grid: some View {
         let table = vm.editedMap?.table(vm.selectedTable)
         let orig = vm.mapState.map?.table(vm.selectedTable)
-        let columns = [GridItem(.fixed(rowLabelW), spacing: 0)]
+        let columns: [GridItem] = [GridItem(.fixed(rowLabelW), spacing: 0)]
             + Array(repeating: GridItem(.fixed(cellW), spacing: 0), count: MapTable.cols)
 
         return ScrollView([.horizontal, .vertical]) {
@@ -290,7 +290,7 @@ struct MapScreen: View {
         let norm = table.normalized(value)
         let selected = vm.selectedCell == MapCellSel(row: r, col: c)
         let dirty = original.map { $0.at(r, c) != value } ?? false
-        let unit = table.unit.isEmpty ? "" : " \(table.unit)"
+        let unit = table.id.unit.isEmpty ? "" : " \(table.id.unit)"
 
         return Text(table.format(value))
             .font(.system(size: 9, weight: selected ? .semibold : .regular, design: .monospaced))
@@ -349,7 +349,7 @@ struct MapScreen: View {
 
                 Spacer(minLength: 8)
 
-                Text("Rentang \(table.valueRange.lowerBound)…\(table.valueRange.upperBound)")
+                Text("Rentang \(table.id.valueRange.lowerBound)…\(table.id.valueRange.upperBound)")
                     .font(.caption)
                     .foregroundStyle(AppPalette.onSurfaceMuted(dark))
             } else {
@@ -368,8 +368,8 @@ struct MapScreen: View {
 
     private func previewText(_ table: MapTable) -> String {
         guard let v = Int(editBuffer.trimmingCharacters(in: .whitespaces)) else { return "—" }
-        let clamped = min(max(v, table.valueRange.lowerBound), table.valueRange.upperBound)
-        return "= \(table.format(clamped))\(table.unit.isEmpty ? "" : " \(table.unit)")"
+        let clamped = min(max(v, table.id.valueRange.lowerBound), table.id.valueRange.upperBound)
+        return "= \(table.format(clamped))\(table.id.unit.isEmpty ? "" : " \(table.id.unit)")"
     }
 
     private func applyEdit() {
@@ -399,7 +399,7 @@ struct MapScreen: View {
 
     private var phaseIcon: String {
         if !vm.isConnected { return "wifi.slash" }
-        switch vm.mapState.phase {
+        return switch vm.mapState.phase {
         case .idle: "doc.text.magnifyingglass"
         case .requesting, .readingCal, .readingMap: "arrow.triangle.2.circlepath"
         case .done: "checkmark.circle.fill"
@@ -409,7 +409,7 @@ struct MapScreen: View {
 
     private var phaseTint: Color {
         if !vm.isConnected { return AppPalette.onSurfaceMuted(dark) }
-        switch vm.mapState.phase {
+        return switch vm.mapState.phase {
         case .idle: AppPalette.onSurfaceMuted(dark)
         case .requesting, .readingCal, .readingMap: AppPalette.info(dark)
         case .done: AppPalette.success(dark)

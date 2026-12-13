@@ -669,7 +669,7 @@ final class AppViewModel: ObservableObject {
     /// Jumlah baris berubah (edit vs hasil baca) — utk label UI & tombol tulis.
     var mapDirtyRowCount: Int {
         guard let orig = mapState.map, let edited = editedMap, orig != edited else { return 0 }
-        return MapRowFrames.changedRowCount(original: orig, edited: edited, core: 0)
+        return MapRowFrames.changedRowCount(original: orig, edited: edited)
     }
 
     /// Buang semua edit — kembali ke kondisi hasil baca.
