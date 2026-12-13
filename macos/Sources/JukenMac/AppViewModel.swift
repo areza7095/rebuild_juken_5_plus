@@ -370,7 +370,8 @@ final class AppViewModel: ObservableObject {
     /// Umur telemetri terakhir (detik) — untuk indikator staleness; nil bila belum ada data.
     func telemetryAgeSec(nowMs: Int64? = nil) -> Int64? {
         guard telemetryAtMs > 0 else { return nil }
-        let now = nowMs ?? nowMs()
+        // catatan: parameter `nowMs` menimpa nama method -> panggil via self.
+        let now = nowMs ?? self.nowMs()
         return max(0, (now - telemetryAtMs) / 1000)
     }
 

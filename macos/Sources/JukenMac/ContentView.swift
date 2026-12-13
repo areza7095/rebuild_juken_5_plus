@@ -10,8 +10,10 @@ struct ContentView: View {
     private var dark: Bool { scheme == .dark }
 
     var body: some View {
-        NavigationSplitView(selection: vm.route.optionalSelection) {
-            List(SidebarRoute.allCases, selection: vm.route.optionalSelection) { route in
+        // init(sidebar:detail:) — selection cukup di List (navigationSplitView
+        // selection binding tidak wajib untuk 2 kolom driven by state).
+        NavigationSplitView {
+            List(SidebarRoute.allCases, selection: $vm.route.optionalSelection) { route in
                 SidebarRow(route: route)
                     .tag(route)
                     .disabled(!route.available)
