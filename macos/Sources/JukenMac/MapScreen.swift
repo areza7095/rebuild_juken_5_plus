@@ -361,7 +361,12 @@ struct MapGridView: View, Equatable {
 
     /// `onSelect` sengaja tidak dibandingkan: closure-nya selalu menunjuk
     /// `AppViewModel` yang sama, jadi nilainya tidak pernah basi.
-    static func == (lhs: MapGridView, rhs: MapGridView) -> Bool {
+    ///
+    /// `nonisolated` wajib — `View` diisolasi `@MainActor` di Swift 6 sehingga
+    /// `==` ikut MainActor dan gagal memenuhi syarat `Equatable` yang nonisolated.
+    /// Aman: yang dibaca cuma properti `let` bertipe Sendable (Bool, MapTable,
+    /// MapCellSel) — aturan SE-0306 mengizinkan akses begini dari konteks nonisolated.
+    nonisolated static func == (lhs: MapGridView, rhs: MapGridView) -> Bool {
         lhs.dark == rhs.dark
             && lhs.table == rhs.table
             && lhs.original == rhs.original

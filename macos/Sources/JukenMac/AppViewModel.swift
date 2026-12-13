@@ -88,7 +88,8 @@ struct MapReadState: Equatable {
 }
 
 /// Sel terpilih di grid (row TPS, col RPM).
-struct MapCellSel: Equatable {
+/// `Sendable` eksplisit: dipakai di `MapGridView.==` yang `nonisolated`.
+struct MapCellSel: Equatable, Sendable {
     let row: Int
     let col: Int
 }
