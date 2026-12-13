@@ -57,14 +57,14 @@ public final class SerialTransport: BytePipe, @unchecked Sendable {
             guard markers.contains(where: { lower.contains($0.lowercased()) }) else { continue }
             let isCallout = e.hasPrefix("cu.")
             let desc = SerialPortDescriptor(path: "/dev/\(e)", name: String(e.dropFirst(3)), isCallout: isCallout)
-            (isCallout ? &callout : &dialin).append(desc)
+            if isCallout { callout.append(desc) } else { dialin.append(desc) }
         }
         return callout + dialin
     }
 
     // --------------------------------------------------------------- connect
 
-    public func connect(completion: @escaping (Bool) -> Void) {
+    public func connect(completion: @escaping @Sendable (Bool) -> Void) {
         stateBox.set(.connecting)
 
         let handle = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
@@ -140,12 +140,16 @@ public final class SerialTransport: BytePipe, @unchecked Sendable {
         guard tcgetattr(handle, &tio) == 0 else { return false }
         cfmakeraw(&tio)
         // 8N1 + receiver enable + ignore modem control lines (CREAD | CLOCAL)
-        tio.c_cflag |= UInt32(CS8 | CREAD | CLOCAL)
+        // tcflag_t = UInt di Darwin, UInt32 di Linux -> konversi eksplisit.
+        tio.c_cflag |= tcflag_t(CS8 | CREAD | CLOCAL)
         let speed = Self.speedConstant(for: baud)
         cfsetispeed(&tio, speed)
         cfsetospeed(&tio, speed)
-        tio.c_cc[Int(VMIN)] = 0
-        tio.c_cc[Int(VTIME)] = 0
+        // c_cc adalah tuple tetap di Darwin (bukan array) -> tulis lewat raw bytes.
+        withUnsafeMutableBytes(of: &tio.c_cc) { cc in
+            cc[Int(VMIN)] = 0
+            cc[Int(VTIME)] = 0
+        }
         guard tcsetattr(handle, TCSANOW, &tio) == 0 else { return false }
         // DTR + RTS menyala (app Windows: DTR = enabled, ReliableSerialPort IL_002C-IL_0057)
         var bits: Int32 = 0
@@ -164,7 +168,8 @@ public final class SerialTransport: BytePipe, @unchecked Sendable {
         case 57600: return speed_t(B57600)
         case 115200: return speed_t(B115200)
         case 230400: return speed_t(B230400)
-        case 460800: return speed_t(B460800)
+        // Darwin tidak mendefinisikan B460800 — mode logger 460800 (Fase 4)
+        // akan pakai ioctl IOSSIOSPEED khusus, bukan termios biasa.
         default: return speed_t(B57600)
         }
     }

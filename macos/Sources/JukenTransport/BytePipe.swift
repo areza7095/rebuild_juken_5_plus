@@ -23,7 +23,7 @@ public protocol BytePipe: AnyObject {
     var state: PipeState { get }
     var onBytes: (([UInt8]) -> Void)? { get set }
     var onClosed: ((String) -> Void)? { get set }
-    func connect(completion: @escaping (Bool) -> Void)
+    func connect(completion: @escaping @Sendable (Bool) -> Void)
     func send(_ data: Data)
     func disconnect(notify: Bool)
 }

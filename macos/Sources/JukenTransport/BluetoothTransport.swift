@@ -70,7 +70,7 @@ public final class BluetoothTransport: NSObject, BytePipe {
 
     // -------------------------------------------------------------- connect
 
-    public func connect(completion: @escaping (Bool) -> Void) {
+    public func connect(completion: @escaping @Sendable (Bool) -> Void) {
         stateBox.set(.connecting)
         guard let device = IOBluetoothDevice(addressString: address) else {
             stateBox.set(.closed("Perangkat BT tidak ditemukan"))
@@ -127,7 +127,7 @@ public final class BluetoothTransport: NSObject, BytePipe {
 
     public func disconnect(notify: Bool) {
         lock.lock(); let ch = channel; channel = nil; lock.unlock()
-        _ = ch?.closeChannel()
+        _ = ch?.close()
         stateBox.set(.idle)
         if notify { onClosed?("Terputus manual") }
     }
@@ -135,12 +135,12 @@ public final class BluetoothTransport: NSObject, BytePipe {
     // -------------------------------------------------------------- intern
 
     /// Cari RFCOMM channel ID dari service record SPP (cache SDP perangkat).
-    /// Signature asli (IOBluetoothDevice.h / IOBluetoothSDPServiceRecord.h):
-    ///   - (IOBluetoothSDPServiceRecord *)getServiceRecordForUUID:(IOBluetoothSDPUUID *);
+    /// Signature Swift (rename Swift 3, obsoleted: getServiceRecordForUUID):
+    ///   - getServiceRecord(for:) -> IOBluetoothSDPServiceRecord!
     ///   - (IOReturn)getRFCOMMChannelID:(BluetoothRFCOMMChannelID *)rfcommChannelID;
     private static func rfcommChannel(in device: IOBluetoothDevice, uuid16: UInt16) -> UInt8? {
         let uuid = IOBluetoothSDPUUID(uuid16: uuid16)
-        guard let record = device.getServiceRecordForUUID(uuid) else { return nil }
+        guard let record = device.getServiceRecord(for: uuid) else { return nil }
         var channelID: BluetoothRFCOMMChannelID = 0
         guard record.getRFCOMMChannelID(&channelID) == kIOReturnSuccess else { return nil }
         return channelID
@@ -148,7 +148,7 @@ public final class BluetoothTransport: NSObject, BytePipe {
 
     private func close(reason: String, notify: Bool) {
         lock.lock(); let ch = channel; channel = nil; lock.unlock()
-        _ = ch?.closeChannel()
+        _ = ch?.close()
         stateBox.set(.closed(reason))
         if notify { onClosed?(reason) }
     }

@@ -10,8 +10,8 @@ struct ContentView: View {
     private var dark: Bool { scheme == .dark }
 
     var body: some View {
-        NavigationSplitView(selection: $vm.route) {
-            List(SidebarRoute.allCases, selection: $vm.route) { route in
+        NavigationSplitView(selection: vm.route.optionalSelection) {
+            List(SidebarRoute.allCases, selection: vm.route.optionalSelection) { route in
                 SidebarRow(route: route)
                     .tag(route)
                     .disabled(!route.available)
@@ -55,6 +55,19 @@ struct ContentView: View {
         case .console: ConsoleScreen(vm: vm)
         case .map, .params, .logger: ComingSoon(route: vm.route)
         }
+    }
+}
+
+// MARK: - Bridge selection opsional
+
+extension Binding where Value: Hashable {
+    /// API selection SwiftUI (`NavigationSplitView`/`List`) menerima `Binding<T?>`;
+    /// bridge dari binding non-optional tanpa mengubah state di ViewModel.
+    var optionalSelection: Binding<Value?> {
+        Binding<Value?>(
+            get: { self.wrappedValue },
+            set: { if let v = $0 { self.wrappedValue = v } }
+        )
     }
 }
 

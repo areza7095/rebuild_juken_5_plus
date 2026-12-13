@@ -33,7 +33,7 @@ public final class WifiTransport: BytePipe, @unchecked Sendable {
         self.port = port
     }
 
-    public func connect(completion: @escaping (Bool) -> Void) {
+    public func connect(completion: @escaping @Sendable (Bool) -> Void) {
         lock.lock()
         connectDone = false
         closedNotified = false
@@ -133,7 +133,7 @@ public final class WifiTransport: BytePipe, @unchecked Sendable {
         return true
     }
 
-    private func finishConnect(_ ok: Bool, _ completion: @escaping (Bool) -> Void) {
+    private func finishConnect(_ ok: Bool, _ completion: @escaping @Sendable (Bool) -> Void) {
         if markConnectDone() { completion(ok) }
     }
 
