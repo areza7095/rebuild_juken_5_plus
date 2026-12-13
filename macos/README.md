@@ -25,6 +25,10 @@ macos/
 │   │   ├── LiveSession.swift      # state machine: 1B00→1617→160A, keepalive 3s, wd 17s
 │   │   ├── Metrics.swift
 │   │   ├── BulkTransfer.swift     # marker #B1#/#B2#/#B3# + *eE* + verifikasi CRC
+│   │   ├── BulkReceiver.swift     # pengumpul payload berukuran TEPAT (cal/map)
+│   │   ├── MapModel.swift         # coreJ6_t: 5 tabel 21×61 + serialisasi round-trip
+│   │   ├── CalParser.swift        # cal_t 1012 B: identitas ECU + ecu_pt
+│   │   ├── MapRowFrames.swift     # frame tulis baris 2601/2602/2603/2605 + diff
 │   │   └── CommandQueue.swift     # korelasi request→balasan + retry (spec §5.1, §6.4)
 │   ├── JukenTransport/      # TIDAK tahu protokol — hanya pipa byte (BytePipe)
 │   │   ├── BytePipe.swift
@@ -37,8 +41,9 @@ macos/
 │       ├── Theme.swift               # token NomadKit (Sand/Ocean/Forest + dark turunan)
 │       ├── Components.swift          # StatusCard/Pill, Skeleton, MetricCard, DialGauge
 │       ├── ContentView.swift         # NavigationSplitView + toolbar + menu
-│       └── ConnectScreen / LiveScreen / ConsoleScreen.swift
-└── Tests/JukenCoreTests/    # 57 test: 40 golden vector + 17 bulk/queue
+│       ├── ConnectScreen / LiveScreen / ConsoleScreen.swift
+│       └── MapScreen.swift           # Fase 2: baca/tulis peta + grid heatmap 21×61
+└── Tests/JukenCoreTests/    # 77 test: 40 golden + 17 bulk/queue + 20 map/cal
 ```
 
 ## Desain (NomadKit, versi macOS)
@@ -55,7 +60,7 @@ macos/
 
 ```bash
 cd macos
-swift test          # 57 unit test (tanpa hardware)
+swift test          # 77 unit test (tanpa hardware)
 swift run JukenMac  # dev cepat — window SwiftUI
 ```
 
@@ -88,11 +93,34 @@ di-gate `#if os(macOS)` sehingga build Linux tetap hijau.
 3. Tab **Console**: kirim `160B` → live berhenti (A603 hilang); `160A` → jalan lagi.
 4. Cabut kunci/kabel → status **Reconnect** dengan backoff 2/5/10/30 s, lalu kembali live.
 
+## Fase 2 — smoke test peta (Map)
+
+Sesi baca berjalan **otomatis sekali** saat pertama masuk streaming (log:
+`Streaming aktif — baca peta otomatis`), atau manual lewat tombol **Baca Peta**:
+
+1. `TX 1500` → `RX 9500;<calCRC>;<mapCRC>` (hex) — 4 dtk.
+2. `TX 1501` → `#B1#` + **1012 byte** cal (8 dtk) → identitas ECU muncul
+   (nama/tipe/firmware/limiter).
+3. `TX 1502` → `#B2#` + **10248 byte** map (8 dtk) → grid 21 TPS × 61 RPM terisi,
+   heatmap Ocean→Sand, live kembali otomatis (`1617`/`160A`).
+4. Kartu **CRC** menampilkan status verifikasi CRC32 STM32 lokal vs nilai ECU —
+   harus "Cocok" (ikon + teks, bukan warna saja).
+5. **Edit**: klik sel → isi nilai di panel bawah → Terapkan (sel berubah ditandai
+   titik merah + badge "N baris berubah").
+6. **Tulis**: tombol merah → konfirmasi → kirim baris berubah
+   (`2601/2602/2603/2605;<core>;<tpsIdx>;v0..v60`) → otomatis baca ulang untuk
+   verifikasi. `<core>` dari telemetri A603 (fallback `MapNo` cal).
+
+> ⚠️ **Format tulis**: bukti penuh di docs hanya untuk `2602` (bukti IL
+> `Form1.SetTextTelemetri`); `2601/2603/2605` diasumsikan simetris. Selalu cek
+> hasil baca-ulang + CRC setelah tulis pertama kali. `FuelCorTB1` tidak punya
+> opcode tulis (read-only, sama dgn app resmi).
+
 ### Catatan transport
 
 - **Bluetooth**: modul BT ECU = SPP classic → wajib **pair dulu** di System Settings →
   Bluetooth (PIN umum 1234/0000). Aplikasi mencari service record UUID `00001101…`
-  (`getServiceRecordForUUID` + `getRFCOMMChannelID` out-param) lalu fallback scan
+  (`getServiceRecord(for:)` + `getRFCOMMChannelID` out-param) lalu fallback scan
   channel RFCOMM 1…9.
   **Status API: terverifikasi** terhadap header SDK macOS asli
   (`IOBluetoothDevice.h` / `IOBluetoothRFCOMMChannel.h` / `IOBluetoothSDPUUID.h`)
@@ -107,8 +135,8 @@ di-gate `#if os(macOS)` sehingga build Linux tetap hijau.
 
 ## Roadmap (per sesi docs/)
 
-- **Fase 2** — Map: bulk `#B1#`(cal 1012) / `#B2#`(map 10248) via `1501`/`1502`,
-  verifikasi CRC `9500`, editor grid 21 TPS × 61 RPM.
+- **Fase 2 (SELESAI)** — Map: bulk `#B1#`(cal 1012) / `#B2#`(map 10248) via `1501`/`1502`,
+  verifikasi CRC `9500`, editor grid 21 TPS × 61 RPM, tulis baris `260x`.
 - **Fase 3** — Parameter editor (`ecu_pt`/`appl_t`/`Bike_ft`/`engine_pt`, write `0x36xx`).
 - **Fase 4** — Data logger: mode `150d;1` (460800 baud), bulk `#B3#` (record 28 B),
   viewer tabel/chart, export CSV.

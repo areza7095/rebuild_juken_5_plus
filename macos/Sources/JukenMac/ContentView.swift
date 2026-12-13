@@ -55,7 +55,8 @@ struct ContentView: View {
         case .connect: ConnectScreen(vm: vm)
         case .live: LiveScreen(vm: vm)
         case .console: ConsoleScreen(vm: vm)
-        case .map, .params, .logger: ComingSoon(route: vm.route)
+        case .map: MapScreen(vm: vm)
+        case .params, .logger: ComingSoon(route: vm.route)
         }
     }
 }
@@ -126,8 +127,6 @@ private struct ComingSoon: View {
 
     private var phaseNote: String {
         switch route {
-        case .map:
-            "Baca/tulis map ECU (bulk #B1#/#B2# + CRC32 STM32) dan editor grid 21 TPS × 61 RPM."
         case .params:
             "Editor parameter ECU (ecu_pt/appl_t/Bike_ft/engine_pt) — simpan via opcode 0x36xx."
         case .logger:

@@ -35,13 +35,62 @@ enum SidebarRoute: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Fase 1 baru menyediakan connect/live/console; sisanya roadmap.
+    /// Fase 1 menyediakan connect/live/console; Fase 2 menambah map; sisanya roadmap.
     var available: Bool {
         switch self {
-        case .connect, .live, .console: true
-        case .map, .params, .logger: false
+        case .connect, .live, .console, .map: true
+        case .params, .logger: false
         }
     }
+}
+
+/// Fase pembacaan bulk peta (port MapReadPhase Android).
+enum MapReadPhase: Equatable {
+    case idle, requesting, readingCal, readingMap, done, failed
+}
+
+/// Status baca peta + hasilnya (alur spec bagian 7.1):
+/// `1500` → `9500;<crcCal>;<crcMap>` (hex), `1501` → `#B1#` + 1012 byte cal,
+/// `1502` → `#B2#` + 10248 byte map; CRC lokal (STM32) divalidasi vs nilai ECU.
+struct MapReadState: Equatable {
+    var phase: MapReadPhase = .idle
+    var received: Int = 0
+    var expected: Int = 0
+    var error: String?
+    var cal: EcuCal?
+    var map: EcuMap?
+    var calCrc: String?
+    var mapCrc: String?
+    var calCrcOk: Bool?
+    var mapCrcOk: Bool?
+    var readAtMs: Int64 = 0
+
+    var isRunning: Bool {
+        phase == .requesting || phase == .readingCal || phase == .readingMap
+    }
+
+    var isSuccess: Bool { phase == .done && cal != nil && map != nil }
+
+    var progress: Double {
+        expected <= 0 ? 0 : Double(received) / Double(expected)
+    }
+
+    var phaseLabel: String {
+        switch phase {
+        case .idle: "Belum ada pembacaan"
+        case .requesting: "Minta CRC peta (1500)…"
+        case .readingCal: "Membaca cal_t (1501)…"
+        case .readingMap: "Membaca coreJ6_t (1502)…"
+        case .done: "Peta terbaca"
+        case .failed: "Gagal"
+        }
+    }
+}
+
+/// Sel terpilih di grid (row TPS, col RPM).
+struct MapCellSel: Equatable {
+    let row: Int
+    let col: Int
 }
 
 enum TransportKind: String, CaseIterable, Identifiable {
@@ -106,10 +155,25 @@ final class AppViewModel: ObservableObject {
     @Published var endpointLabel: String = ""
     @Published var log: [LogLine] = []
 
+    // peta (Fase 2)
+    @Published var mapState = MapReadState()
+    /// Salinan kerja utk edit — di-reset dari hasil baca; diganti saat baca ulang.
+    @Published var editedMap: EcuMap?
+    @Published var selectedTable: MapTableId = .fuelBase
+    @Published var selectedCell: MapCellSel?
+
     // ------------------------------------------------------------- internal
     private var pipe: BytePipe?
     private let splitter = LineSplitter()
     private let session = LiveSession()
+
+    // bulk peta (Fase 2)
+    private let bulkReceiver = BulkReceiver()
+    private var crcCont: CheckedContinuation<CrcReply?, Never>?
+    private var bulkCont: CheckedContinuation<[UInt8]?, Never>?
+    private var mapReadActive = false
+    private var mapReadSeq = 0
+    private var mapAutoReadDone = false
 
     private var tickTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -147,6 +211,7 @@ final class AppViewModel: ObservableObject {
         manualDisconnect = false
         telemetry = nil
         errorMessage = nil
+        resetMapState()
 
         guard let pipe = makePipe() else { return }
         self.pipe = pipe
@@ -188,6 +253,8 @@ final class AppViewModel: ObservableObject {
         pipe = nil
         session.onDisconnected()
         splitter.reset()
+        cancelBulkWaiters()
+        resetMapState()
         status = .disconnected
         errorMessage = nil
         appendLog(.info, "Terputus manual")
@@ -273,25 +340,67 @@ final class AppViewModel: ObservableObject {
     // --------------------------------------------------------------- RX / TX
 
     private func handleBytes(_ data: [UInt8]) {
+        // Jalur bulk: saat pengumpulan payload aktif, byte diserap mentah ke BulkReceiver.
+        // Payload biner — jangan dilewatkan ke LineSplitter (bisa memecah byte acak jadi baris).
+        if bulkReceiver.active {
+            handleBulkBytes(data)
+            return
+        }
         let lines = splitter.feed(data)
         guard !lines.isEmpty else { return }
         let now = nowMs()
         var txs: [String] = []
         for line in lines {
             appendLog(.rx, line)
+            let reply = ReplyDispatch.parse(line)
+            // Balasan CRC bulk "9500;<crcCal>;<crcMap>" (hex) -> lengkapi penunggu.
+            if reply.code == Opcodes.BulkReply.FeedBack_CRC,
+               reply.parts.count >= 3,
+               let pending = crcCont
+            {
+                crcCont = nil
+                pending.resume(returning: BulkParser.parseCrcReply(line))
+            }
             txs += session.onRxLine(line, nowMs: now)
-            if ReplyDispatch.parse(line).isTelemetry, let t = TelemetryParser.parse(line) {
+            if reply.isTelemetry, let t = TelemetryParser.parse(line) {
                 telemetry = t
                 telemetryAtMs = now
             }
         }
         if session.connected { syncStatus() }
         if !txs.isEmpty { sendFrames(txs) }
+
+        // AUTO-READ sekali per sesi, begitu streaming (A603 pertama) — port Android.
+        if !mapAutoReadDone, !mapReadActive, session.state == .streaming {
+            mapAutoReadDone = true
+            appendLog(.info, "Streaming aktif — baca peta otomatis (cal + map)")
+            requestMapRead()
+        }
+    }
+
+    /// Salurkan byte saat bulk aktif; lengkapi penunggu saat payload ukuran tepat tercapai.
+    private func handleBulkBytes(_ data: [UInt8]) {
+        if let payload = bulkReceiver.feed(data) {
+            bulkReceiver.cancel()  // selesai — sisa byte (end marker *eE*) dibuang
+            appendLog(.info, "Payload bulk lengkap: \(payload.count) byte")
+            let cont = bulkCont
+            bulkCont = nil
+            cont?.resume(returning: payload)
+        } else {
+            // Progres byte utk UI (received/expected).
+            let got = bulkReceiver.received
+            let exp = bulkReceiver.expected
+            if mapState.received != got || mapState.expected != exp {
+                mapState.received = got
+                mapState.expected = exp
+            }
+        }
     }
 
     private func handleClosed(_ reason: String) {
         guard !manualDisconnect else { return }
         tickTask?.cancel()
+        cancelBulkWaiters()  // baca peta sedang jalan -> gagal cepat, jangan nunggu timeout
         appendLog(.info, "Koneksi terputus: \(reason)")
         scheduleReconnect(reason)
     }
@@ -365,6 +474,241 @@ final class AppViewModel: ObservableObject {
 
     func clearLog() {
         log.removeAll()
+    }
+
+    // ----------------------------------------------------------------- peta
+
+    /// Reset seluruh state peta (connect/disconnect — data lama jangan nyangkut).
+    private func resetMapState() {
+        cancelBulkWaiters()
+        mapReadSeq += 1        // batalkan sesi baca yang sedang berjalan
+        mapReadActive = false
+        mapAutoReadDone = false
+        mapState = MapReadState()
+        editedMap = nil
+        selectedCell = nil
+    }
+
+    /// Lepas penunggu async agar tidak menggantung saat koneksi putus.
+    private func cancelBulkWaiters() {
+        bulkReceiver.cancel()
+        if let c = crcCont { crcCont = nil; c.resume(returning: nil) }
+        if let c = bulkCont { bulkCont = nil; c.resume(returning: nil) }
+    }
+
+    /// Mulai sesi baca peta (sekali jalan pada satu waktu).
+    func requestMapRead() {
+        guard isConnected else {
+            appendLog(.info, "Tidak tersambung — baca peta butuh koneksi")
+            return
+        }
+        guard !mapReadActive else { return }
+        startMapRead()
+    }
+
+    private func startMapRead() {
+        mapReadActive = true
+        mapReadSeq += 1
+        let seq = mapReadSeq
+        Task { @MainActor [weak self] in
+            await self?.runMapRead(seq: seq)
+            // hanya task SESI TERAKHIR yang boleh melepas flag
+            // (sesi lama bisa masih menyusul setelah disconnect + baca baru)
+            guard let self, self.mapReadSeq == seq else { return }
+            self.mapReadActive = false
+        }
+    }
+
+    /// Alur baca (spec bagian 7.1) — port `EcUService.runMapRead`:
+    ///  1. keluar live dulu (160B) + drain — telemetri A603 dilarang nimpa payload biner;
+    ///  2. TX `1500` → tunggu `9500;<crcCal>;<crcMap>` (4 dtk);
+    ///  3. TX `1501` → `#B1#` + 1012 byte cal (8 dtk) → `CalParser.parse`;
+    ///  4. TX `1502` → `#B2#` + 10248 byte map (8 dtk) → `EcuMap.parse`;
+    ///  5. CRC lokal (STM32) divalidasi vs nilai ECU;
+    ///  6. kembali live bila sebelumnya sedang live.
+    ///
+    /// `seq` = nomor urut sesi baca; setelah tiap `await`, sesi yang sudah
+    /// kadaluarsa (disconnect / sesi baru) batal total — jangan nimpa state.
+    private func runMapRead(seq: Int) async {
+        let wasLive = session.state == .streaming || session.state == .liveRequested
+        mapState = MapReadState(phase: .requesting)
+        if wasLive {
+            sendFrames(session.stopLive(nowMs: nowMs()))
+            syncStatus()
+            try? await Task.sleep(nanoseconds: 400_000_000)  // drain sisa frame live
+        }
+        guard mapReadSeq == seq else { return }
+
+        // (2) CRC kedua tabel
+        appendLog(.info, "Minta CRC peta (1500)…")
+        guard let crc = await waitCrcReply(timeoutMs: 4000) else {
+            guard mapReadSeq == seq else { return }
+            failMapRead("Timeout / koneksi terputus — tidak ada balasan CRC (9500)")
+            resumeLive(wasLive)
+            return
+        }
+        guard mapReadSeq == seq else { return }
+
+        // (3) cal_t
+        appendLog(.info, "Minta cal_t (1501)…")
+        mapState.phase = .readingCal
+        guard let calBytes = await requestBulk(.cal, command: Opcodes.BulkCommand.REQ_PARAM) else {
+            guard mapReadSeq == seq else { return }
+            failMapRead("Timeout — ECU tidak kirim cal_t (1012 byte)")
+            resumeLive(wasLive)
+            return
+        }
+        guard let cal = try? CalParser.parse(calBytes) else {
+            failMapRead("cal_t tidak valid (\(calBytes.count) byte)")
+            resumeLive(wasLive)
+            return
+        }
+        guard mapReadSeq == seq else { return }
+
+        // (4) coreJ6_t
+        appendLog(.info, "Minta coreJ6_t (1502)…")
+        mapState.phase = .readingMap
+        guard let mapBytes = await requestBulk(.map, command: Opcodes.BulkCommand.REQ_MAP) else {
+            guard mapReadSeq == seq else { return }
+            failMapRead("Timeout — ECU tidak kirim coreJ6_t (10248 byte)")
+            resumeLive(wasLive)
+            return
+        }
+        guard let map = try? EcuMap.parse(mapBytes) else {
+            failMapRead("coreJ6_t tidak valid (\(mapBytes.count) byte)")
+            resumeLive(wasLive)
+            return
+        }
+        guard mapReadSeq == seq else { return }
+
+        // (5) verifikasi CRC lokal vs nilai ECU ("New Get Map Complete Finish CRC")
+        let calOk = BulkParser.verify(payload: calBytes, expected: crc.calCRC)
+        let mapOk = BulkParser.verify(payload: mapBytes, expected: crc.mapCRC)
+        let crcCal = String(format: "%08X", crc.calCRC)
+        let crcMap = String(format: "%08X", crc.mapCRC)
+
+        mapState = MapReadState(
+            phase: .done,
+            received: BulkSizes.map,
+            expected: BulkSizes.map,
+            cal: cal,
+            map: map,
+            calCrc: crcCal,
+            mapCrc: crcMap,
+            calCrcOk: calOk,
+            mapCrcOk: mapOk,
+            readAtMs: nowMs()
+        )
+        editedMap = map
+        selectedCell = nil
+        appendLog(
+            .info,
+            "Peta terbaca: \(cal.ecuName.isEmpty ? "?" : cal.ecuName)"
+                + " · limiter \(cal.rpmLimitValid ? String(cal.rpmLimit) : "?") rpm"
+                + " · CRC \(calOk && mapOk ? "cocok" : "TIDAK cocok")"
+        )
+
+        // (6) kembali live
+        resumeLive(wasLive)
+    }
+
+    /// TX `1500`, tunggu `9500;…` (hex) dengan timeout.
+    private func waitCrcReply(timeoutMs: Int64) async -> CrcReply? {
+        await withCheckedContinuation { (cont: CheckedContinuation<CrcReply?, Never>) in
+            crcCont = cont
+            sendFrames([FrameCodec.buildLine(command: Opcodes.BulkCommand.REQ_CRC)])
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutMs) * 1_000_000)
+                if let pending = self.crcCont {
+                    self.crcCont = nil
+                    pending.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// TX 1 perintah bulk, tunggu payload tepat ukuran target (timeout 8 dtk).
+    private func requestBulk(_ target: BulkReceiver.Target, command: Int) async -> [UInt8]? {
+        splitter.reset()             // buang sisa baris live terpotong
+        bulkReceiver.begin(target)   // siap terima SEBELUM TX supaya byte awal nggak kelewat
+        mapState.received = 0
+        mapState.expected = target.size
+        let payload: [UInt8]? = await withCheckedContinuation { (cont: CheckedContinuation<[UInt8]?, Never>) in
+            bulkCont = cont
+            sendFrames([FrameCodec.buildLine(command: command)])
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                if let pending = self.bulkCont {
+                    self.bulkCont = nil
+                    pending.resume(returning: nil)
+                }
+            }
+        }
+        bulkReceiver.cancel()  // timeout -> berhenti serap byte; jalur baris normal pulih
+        return payload
+    }
+
+    private func failMapRead(_ message: String) {
+        mapState.phase = .failed
+        mapState.error = message
+        appendLog(.info, "Baca peta gagal: \(message)")
+    }
+
+    private func resumeLive(_ wasLive: Bool) {
+        // jangan kirim apa pun bila link sudah dianggap putus (reconnect/error)
+        guard wasLive, session.connected,
+              status != .reconnecting, status != .error
+        else { return }
+        sendFrames(session.requestLive(nowMs: nowMs()))
+        syncStatus()
+        appendLog(.info, "Kembali ke mode live…")
+    }
+
+    // ------------------------------------------------------------ tulis peta
+
+    /// Jumlah baris berubah (edit vs hasil baca) — utk label UI & tombol tulis.
+    var mapDirtyRowCount: Int {
+        guard let orig = mapState.map, let edited = editedMap, orig != edited else { return 0 }
+        return MapRowFrames.changedRowCount(original: orig, edited: edited, core: 0)
+    }
+
+    /// Buang semua edit — kembali ke kondisi hasil baca.
+    func discardMapEdits() {
+        if let m = mapState.map { editedMap = m }
+        appendLog(.info, "Edit peta dibuang")
+    }
+
+    /// Set 1 sel hasil edit (nilai dikembalikan setelah di-clamp ke rentang tipe data).
+    func setMapCell(_ sel: MapCellSel, value: Int) -> Int? {
+        guard editedMap != nil else { return nil }
+        return editedMap?.setValue(table: selectedTable, row: sel.row, col: sel.col, value: value)
+    }
+
+    /// Tulis baris yang berubah ke ECU (`2601/2602/2603/2605`), lalu baca ulang
+    /// untuk verifikasi. `<core>` diambil dari telemetri A603 (idx 3); fallback `MapNo`.
+    func writeMapToEcu() {
+        guard isConnected else {
+            appendLog(.info, "Belum tersambung — tulis dibatalkan")
+            return
+        }
+        guard let orig = mapState.map, let edited = editedMap else {
+            appendLog(.info, "Belum ada peta terbaca — baca dulu sebelum tulis")
+            return
+        }
+        let core = telemetry?.coreId ?? mapState.cal?.mapNo ?? 0
+        let rows = MapRowFrames.writeDiff(original: orig, edited: edited, core: core)
+        guard !rows.isEmpty else {
+            appendLog(.info, "Tidak ada perubahan untuk ditulis")
+            return
+        }
+        sendFrames(rows.map { $0.2 })
+        appendLog(.info, "Tulis \(rows.count) baris peta (core \(core))…")
+        // Verifikasi: baca ulang CRC + peta setelah ECU memproses.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            self.appendLog(.info, "Verifikasi: baca ulang peta…")
+            self.requestMapRead()
+        }
     }
 
     /// Umur telemetri terakhir (detik) — untuk indikator staleness; nil bila belum ada data.
