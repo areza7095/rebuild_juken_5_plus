@@ -160,10 +160,12 @@ Tab **Logger** (sidebar) menarik data logger ECU (`log_t`, 28 byte per sampel):
    kelipatan 28 — menolak pola end-marker kebetulan di dalam biner.
 2. **CRC_LOG** = `Crc32Stm32(payload)` dihitung lokal dan ditampilkan
    (docs tidak menyediakan nilai acuan ECU utk log).
-3. **Viewer**: tabel 16 kolom (No, indeks TPS/RPM, 15 field `log_t`) dengan
-   toggle **Raw** (nilai mentah ECU vs nilai terukur), **grafik AFR per
-   sampel** (zona band Rich/Ideal/Lean/Too lean, downsample maks 800 titik),
-   ringkasan sampel/payload/CRC/balasan 9505.
+3. **Viewer**: dua tabel (SwiftUI `TableColumnBuilder` maks 10 kolom per
+   tabel) — *Parameter utama* (No, AFR, EOT, IAT, MAP, VBat, RPM, TPS, PW,
+   Pump/Inj) + *Indeks & sensor tambahan* (No, TPS idx, RPM idx, IATx,
+   Timer, Speed), berbagi toggle **Raw** (nilai mentah ECU vs nilai
+   terukur), **grafik AFR per sampel** (zona band Rich/Ideal/Lean/Too lean,
+   downsample maks 800 titik), ringkasan sampel/payload/CRC/balasan 9505.
 4. **Export CSV** (NSSavePanel): baris caveat skala + header pasangan kolom
    `*_raw` + nilai terukur (desimal `.` locale POSIX).
 5. **Reset Logger** → `1632` (RESET_LOGGER) dengan konfirmasi — menghapus

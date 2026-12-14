@@ -325,10 +325,14 @@ struct LoggerScreen: View {
                 .help("tampilkan nilai mentah ECU (tanpa skala asumsi)")
             }
 
+            // Catatan: TableColumnBuilder maksimum 10 kolom per Table —
+            // 16 field log_t dipecah jadi 2 tabel yang berbagi toggle Raw.
+            Text("Parameter utama")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AppPalette.onSurfaceMuted(dark))
+
             Table(vm.loggerRecords) {
                 TableColumn("No") { r in cell(String(r.id + 1)) }
-                TableColumn("TPS idx") { r in cell(String(r.tpsIdx)) }
-                TableColumn("RPM idx") { r in cell(String(r.rpmIdx)) }
                 TableColumn("AFR") { r in cell(fmt(r.afrValue, 1, raw: r.afr)) }
                 TableColumn("EOT °C") { r in cell(fmt(r.eTempC, 1, raw: r.eTemp)) }
                 TableColumn("IAT °C") { r in cell(fmt(r.aTempC, 1, raw: r.aTemp)) }
@@ -336,14 +340,25 @@ struct LoggerScreen: View {
                 TableColumn("VBat V") { r in cell(fmt(r.vBatVolt, 2, raw: r.vBat)) }
                 TableColumn("RPM") { r in cell(fmt(r.rpmValue, 0, raw: r.eRpm)) }
                 TableColumn("TPS %") { r in cell(fmt(r.tpsPercent, 1, raw: r.tps)) }
-                TableColumn("Pump A") { r in cell(fmt(r.pumpAmps, 3, raw: r.iPull)) }
-                TableColumn("Inj A") { r in cell(fmt(r.injAmps, 3, raw: r.iInj)) }
                 TableColumn("PW ms") { r in cell(fmt(r.pwMs, 3, raw: r.pw)) }
+                TableColumn("Pump/Inj A") { r in cell(pumpInj(r)) }
+            }
+            .frame(minHeight: 160, maxHeight: 320)
+
+            Text("Indeks & sensor tambahan")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AppPalette.onSurfaceMuted(dark))
+                .padding(.top, 4)
+
+            Table(vm.loggerRecords) {
+                TableColumn("No") { r in cell(String(r.id + 1)) }
+                TableColumn("TPS idx") { r in cell(String(r.tpsIdx)) }
+                TableColumn("RPM idx") { r in cell(String(r.rpmIdx)) }
                 TableColumn("IATx °C") { r in cell(fmt(r.aTempExC, 1, raw: r.aTempEx)) }
                 TableColumn("Timer") { r in cell(String(r.timerSpeed)) }
                 TableColumn("Speed") { r in cell(String(r.speed)) }
             }
-            .frame(minHeight: 220, maxHeight: 460)
+            .frame(minHeight: 120, maxHeight: 240)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -362,6 +377,13 @@ struct LoggerScreen: View {
     /// Nilai sel: terukur (digit sesuai presisi) atau mentah bila mode Raw.
     private func fmt(_ scaled: Double, _ digits: Int, raw: Int) -> String {
         showRaw ? String(raw) : String(format: "%.\(digits)f", scaled)
+    }
+
+    /// Gabungan Pump A / Inj A dalam satu kolom ("1.520 / 0.890").
+    private func pumpInj(_ r: LogRecord) -> String {
+        showRaw
+            ? "\(r.iPull) / \(r.iInj)"
+            : String(format: "%.3f / %.3f", r.pumpAmps, r.injAmps)
     }
 }
 

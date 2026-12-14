@@ -1235,16 +1235,15 @@ final class AppViewModel: ObservableObject {
         panel.nameFieldStringValue = "juken_log_\(Self.csvTimestamp()).csv"
         panel.allowedContentTypes = [.commaSeparatedText]
         panel.canCreateDirectories = true
-        panel.begin { response in
-            Task { @MainActor [weak self] in
-                guard response == .OK, let url = panel.url else { return }
-                do {
-                    try Data(csv.utf8).write(to: url, options: .atomic)
-                    self?.appendLog(.info, "CSV disimpan: \(url.lastPathComponent) (\(count) sampel)")
-                } catch {
-                    self?.appendLog(.info, "Gagal simpan CSV: \(error.localizedDescription)")
-                }
-            }
+        NSApp.activate(ignoringOtherApps: true)
+        // runModal (sinkron) — tanpa closure escaping,hindari masalah
+        // Sendable di Swift 6 mode.
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try Data(csv.utf8).write(to: url, options: .atomic)
+            appendLog(.info, "CSV disimpan: \(url.lastPathComponent) (\(count) sampel)")
+        } catch {
+            appendLog(.info, "Gagal simpan CSV: \(error.localizedDescription)")
         }
     }
 
