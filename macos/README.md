@@ -30,6 +30,7 @@ macos/
 │   │   ├── CalParser.swift        # cal_t 1012 B: identitas ECU + ecu_pt
 │   │   ├── MapRowFrames.swift     # frame tulis baris 2601/2602/2603/2605 + diff
 │   │   ├── ParamModel.swift       # Fase 3: 124 field 4 struct + frame 36xx + diff
+│   │   ├── LoggerModel.swift      # Fase 4: log_t 28 B + frame 1505/166F/1632/150d + CSV
 │   │   ├── AfrHistory.swift       # ring buffer riwayat AFR utk grafik Live
 │   │   └── CommandQueue.swift     # korelasi request→balasan + retry (spec §5.1, §6.4)
 │   ├── JukenTransport/      # TIDAK tahu protokol — hanya pipa byte (BytePipe)
@@ -37,6 +38,7 @@ macos/
 │   │   ├── BluetoothTransport.swift  # IOBluetooth RFCOMM (SPP 0x1101 → fallback BRT)
 │   │   ├── WifiTransport.swift       # NWConnection TCP, probe 0x00, buffer 4095
 │   │   └── SerialTransport.swift     # POSIX termios 8N1 57600 + DTR (cu.* prioritas)
+│   │       └─ setBaud 460800 via ioctl IOSSIOSPEED (Fase 4, mode logger)
 │   └── JukenMac/            # SwiftUI app (semua di-gate #if os(macOS))
 │       ├── JukenMacApp.swift
 │       ├── AppViewModel.swift        # orkestrator: tick 250 ms, reconnect 2/5/10/30 s
@@ -45,8 +47,10 @@ macos/
 │       ├── ContentView.swift         # NavigationSplitView + toolbar + menu
 │       ├── ConnectScreen / LiveScreen / ConsoleScreen.swift
 │       ├── MapScreen.swift           # Fase 2: baca/tulis peta + grid heatmap 21×61
-│       └── ParamScreen.swift         # Fase 3: 124 parameter + edit 10 field + verifikasi
-└── Tests/JukenCoreTests/    # 102 test: 40 golden + 17 bulk/queue + 20 map/cal + 20 param + 5 afr
+│       ├── ParamScreen.swift         # Fase 3: 124 parameter + edit 10 field + verifikasi
+│       └── LoggerScreen.swift        # Fase 4: baca log 1505/166F + tabel + grafik + CSV
+└── Tests/JukenCoreTests/    # 118 test: 40 golden + 17 bulk/queue + 20 map/cal
+                              #          + 20 param + 5 afr + 16 logger
 ```
 
 ## Desain (NomadKit, versi macOS)
@@ -63,7 +67,7 @@ macos/
 
 ```bash
 cd macos
-swift test          # 102 unit test (tanpa hardware)
+swift test          # 118 unit test (tanpa hardware)
 swift run JukenMac  # dev cepat — window SwiftUI
 ```
 
@@ -144,6 +148,44 @@ dalam `cal_t` (base: `ecu_pt`@578, `appl_t`@898, `Bike_ft`@962, `engine_pt`@992)
 > UI selalu menampilkan caveat ini, dan verifikasi baca-ulang cal_t wajib
 > sebelum nilai dianggap tersimpan.
 
+## Fase 4 — data logger (baca + viewer + export)
+
+Tab **Logger** (sidebar) menarik data logger ECU (`log_t`, 28 byte per sampel):
+
+1. **Baca Log** → `TX 1505` → balasan `9505;…` (4 dtk; **satuan belum
+   terdokumentasi** — parse best-effort desimal→heks, gagal parse bukan
+   penghalang) → `TX 166F` → `#B3#` + payload **kelipatan 28** + `*eE*`
+   (timeout 20 dtk). Payload disusun `BulkAssembler` berbasis end-marker
+   dengan **aturan alignment**: pola `*eE*` hanya diterima pada offset
+   kelipatan 28 — menolak pola end-marker kebetulan di dalam biner.
+2. **CRC_LOG** = `Crc32Stm32(payload)` dihitung lokal dan ditampilkan
+   (docs tidak menyediakan nilai acuan ECU utk log).
+3. **Viewer**: tabel 16 kolom (No, indeks TPS/RPM, 15 field `log_t`) dengan
+   toggle **Raw** (nilai mentah ECU vs nilai terukur), **grafik AFR per
+   sampel** (zona band Rich/Ideal/Lean/Too lean, downsample maks 800 titik),
+   ringkasan sampel/payload/CRC/balasan 9505.
+4. **Export CSV** (NSSavePanel): baris caveat skala + header pasangan kolom
+   `*_raw` + nilai terukur (desimal `.` locale POSIX).
+5. **Reset Logger** → `1632` (RESET_LOGGER) dengan konfirmasi — menghapus
+   data logger di ECU secara permanen.
+6. **Baud cepat 460800** (`150d;1`): toggle **hanya USB Serial** — host
+   pindah baud via ioctl `IOSSIOSPEED` (`_IOW('T',2,speed_t)` = `0x80085402`,
+   sleep 200 ms sesuai spec §11), kembali `150d;0` + 57600. Transport
+   BT/WiFi menampilkan peringatan teks + ikon dan toggle mati (modul BT/WiFi
+   ECU tetap 57600 — memaksa 460800 memutus link; lihat
+   `docs/id/integration.md` baris 248). Saat disconnect, mode cepat otomatis
+   mengirim `150d;0` dulu sebelum port ditutup.
+7. Sesi baca saling **cross-guard** dengan peta/parameter (sekali jalan),
+   live dihentikan dulu saat baca (payload biner tidak boleh ketimpa A603),
+   lalu live kembali otomatis.
+
+> ⚠️ **Skala `log_t` belum terverifikasi**: docs hanya mendokumentasikan
+> layout offset (§10.1), bukan skala per field. UI + CSV memakai asumsi
+> setara frame A603 (§9): EOT/MAP/IAT/AFR/TPS/VBat ÷10, PUMP/INJ/PW ÷1000,
+> RPM mentah; `TimerSpeed`/`Speed` tampil mentah. Caveat selalu tampil di
+> UI, dan CSV menyertakan semua kolom `*_raw` agar mudah diverifikasi terhadap
+> tangkapan frame A603.
+
 ### Catatan transport
 
 - **Bluetooth**: modul BT ECU = SPP classic → wajib **pair dulu** di System Settings →
@@ -159,7 +201,8 @@ dalam `cal_t` (base: `ecu_pt`@578, `appl_t`@898, `Bike_ft`@962, `engine_pt`@992)
   Yang belum diverifikasi di sini: perilaku runtime (pairing, cache SDP) — uji di Mac.
 - **WiFi**: join AP WiFi ECU dulu (default `192.168.2.6:80`); probe `0x00` otomatis.
 - **Serial**: `cu.usbserial-*` diprioritaskan atas `tty.*` (tidak menunggu DCD);
-  57600 8N1 + DTR — sama dengan app Windows.
+  57600 8N1 + DTR — sama dengan app Windows; mode logger 460800 lewat
+  `setBaud` (ioctl `IOSSIOSPEED`) di tab Logger.
 
 ## Roadmap (per sesi docs/)
 
@@ -168,5 +211,7 @@ dalam `cal_t` (base: `ecu_pt`@578, `appl_t`@898, `Bike_ft`@962, `engine_pt`@992)
 - **Fase 3 (SELESAI)** — Parameter: baca `1501` → 124 field non-reserve di 4 struct,
   pencarian + satuan, edit 10 field ber-opcode `SAVE_*` (`36xx;value` — **belum
   terverifikasi**), verifikasi diff baca ulang cal_t.
-- **Fase 4** — Data logger: mode `150d;1` (460800 baud), bulk `#B3#` (record 28 B),
-  viewer tabel/chart, export CSV.
+- **Fase 4 (SELESAI)** — Data logger: ukuran `1505`→`9505` (best-effort), bulk
+  `#B3#` end-marker kelipatan 28 via `166F`, CRC_LOG lokal, viewer tabel
+  (toggle Raw) + grafik AFR per sampel, export CSV, reset `1632` (konfirmasi),
+  mode cepat `150d;1` 460800 khusus USB Serial (IOSSIOSPEED).

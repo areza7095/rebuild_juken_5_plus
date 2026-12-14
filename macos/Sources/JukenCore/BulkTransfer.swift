@@ -67,6 +67,11 @@ public final class BulkAssembler {
     private var kind: Kind?
     private var buf: [UInt8] = []
     private var search: [UInt8] = []  // penampung parsial marker begin saat menyusut
+    /// Alignment payload utk deteksi end marker: log hanya boleh selesai pada
+    /// kelipatan 28 (GetLogSize) — menolak pola `*eE*` kebetulan di dalam
+    /// payload biner pada posisi tak sejajar. Cal/map = nil (ukuran pasti,
+    /// ditangani BulkReceiver).
+    private var align: Int?
 
     public init() {}
 
@@ -83,6 +88,7 @@ public final class BulkAssembler {
                 if let k = Kind(rawValue: String(decoding: search, as: UTF8.self)), search.count == 4 {
                     collecting = true
                     kind = k
+                    align = (k == .log) ? BulkSizes.log : nil
                     buf.removeAll(keepingCapacity: true)
                     search.removeAll()
                 }
@@ -94,11 +100,18 @@ public final class BulkAssembler {
                 if buf.count >= Self.endMarker.count {
                     let tail = buf.suffix(Self.endMarker.count)
                     if Array(tail) == Self.endMarker {
-                        let payload = Array(buf.dropLast(Self.endMarker.count))
-                        if let k = kind { out.append(.complete(kind: k, payload: payload)) }
-                        collecting = false
-                        kind = nil
-                        buf.removeAll(keepingCapacity: true)
+                        let payloadLen = buf.count - Self.endMarker.count
+                        // tolak pola end marker "kebetulan" pada posisi tak sejajar
+                        // (khusus log: payload harus kelipatan 28)
+                        let aligned = align.map { payloadLen % $0 == 0 } ?? true
+                        if aligned {
+                            let payload = Array(buf.dropLast(Self.endMarker.count))
+                            if let k = kind { out.append(.complete(kind: k, payload: payload)) }
+                            collecting = false
+                            kind = nil
+                            align = nil
+                            buf.removeAll(keepingCapacity: true)
+                        }
                     }
                 }
             }
@@ -109,6 +122,7 @@ public final class BulkAssembler {
     public func reset() {
         collecting = false
         kind = nil
+        align = nil
         buf.removeAll(keepingCapacity: false)
         search.removeAll(keepingCapacity: false)
     }

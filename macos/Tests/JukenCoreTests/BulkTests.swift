@@ -74,13 +74,15 @@ final class BulkTests: XCTestCase {
 
     func testAssemblerMarkerEndTerpotongAntarFeed() {
         let a = BulkAssembler()
-        _ = a.feed(Array("#B3#".utf8) + Array("LOGDATA".utf8) + Array("*e".utf8))
+        // payload log harus kelipatan 28 (aturan alignment end marker)
+        let logPayload = [UInt8](repeating: 0x4C, count: 28)  // 'L'
+        _ = a.feed(Array("#B3#".utf8) + logPayload + Array("*e".utf8))
         XCTAssertTrue(a.isCollecting)
         let out = a.feed(Array("E*".utf8))
         XCTAssertEqual(out.count, 1)
         guard case .complete(let kind, let payload)? = out.first else { return XCTFail("bukan complete") }
         XCTAssertEqual(kind, .log)
-        XCTAssertEqual(payload, Array("LOGDATA".utf8))
+        XCTAssertEqual(payload, logPayload)
     }
 
     func testAssemblerAbaikanByteDiLuarSesiBulk() {

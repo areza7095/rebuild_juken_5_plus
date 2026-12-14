@@ -57,7 +57,7 @@ struct ContentView: View {
         case .console: ConsoleScreen(vm: vm)
         case .map: MapScreen(vm: vm)
         case .params: ParamScreen(vm: vm)
-        case .logger: ComingSoon(route: vm.route)
+        case .logger: LoggerScreen(vm: vm)
         }
     }
 }
@@ -130,8 +130,6 @@ private struct ComingSoon: View {
         switch route {
         case .params:
             "Editor parameter ECU (ecu_pt/appl_t/Bike_ft/engine_pt) — simpan via opcode 0x36xx."
-        case .logger:
-            "Baca data logger (#B3#, record 28 byte), viewer tabel/chart, export CSV."
         default:
             "Segera."
         }

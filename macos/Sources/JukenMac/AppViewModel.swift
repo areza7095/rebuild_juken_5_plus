@@ -1,6 +1,8 @@
 #if os(macOS)
 import Foundation
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import JukenCore
 import JukenTransport
 
@@ -8,7 +10,7 @@ import JukenTransport
 
 enum SidebarRoute: String, CaseIterable, Identifiable {
     case connect, live, console
-    // rute: map (Fase 2), params (Fase 3), logger (Fase 4 — roadmap)
+    // rute: map (Fase 2), params (Fase 3), logger (Fase 4)
     case map, params, logger
 
     var id: String { rawValue }
@@ -36,11 +38,10 @@ enum SidebarRoute: String, CaseIterable, Identifiable {
     }
 
     /// Fase 1 menyediakan connect/live/console; Fase 2 menambah map;
-    /// Fase 3 menambah parameter; logger masih roadmap.
+    /// Fase 3 menambah parameter; Fase 4 menambah logger.
     var available: Bool {
         switch self {
-        case .connect, .live, .console, .map, .params: true
-        case .logger: false
+        case .connect, .live, .console, .map, .params, .logger: true
         }
     }
 }
@@ -121,6 +122,48 @@ struct ParamReadState: Equatable {
     }
 }
 
+/// Fase pembacaan data logger (Fase 4): `1505` → balasan `9505;…` (satuan
+/// belum terdokumentasi), lalu `166F` → `#B3#` + kelipatan 28 byte + `*eE*`
+/// (end-marker — bukan ukuran pasti), CRC_LOG dihitung lokal (tanpa nilai
+/// acuan ECU di docs).
+enum LoggerPhase: Equatable {
+    case idle, askingSize, reading, done, failed
+}
+
+/// Status baca logger + hasilnya.
+struct LoggerReadState: Equatable {
+    var phase: LoggerPhase = .idle
+    var error: String?
+    /// Byte payload terkumpul sejauh ini (progres).
+    var received: Int = 0
+    /// Target byte bila balasan `9505` terparse dan kelipatan 28 (0 = tak diketahui).
+    var expected: Int = 0
+    /// Nilai mentah balasan `9505` (satuan belum terdokumentasi — hanya info).
+    var sizeReply: Int?
+    var recordCount: Int = 0
+    /// CRC32 STM32 lokal atas payload (docs: CRC_LOG) — tanpa nilai acuan ECU.
+    var crcLocal: String?
+    var readAtMs: Int64 = 0
+
+    var isRunning: Bool { phase == .askingSize || phase == .reading }
+    var hasRecords: Bool { recordCount > 0 }
+
+    var phaseLabel: String {
+        switch phase {
+        case .idle: "Belum ada pembacaan"
+        case .askingSize: "Minta ukuran log (1505)…"
+        case .reading: "Membaca data log (166F)…"
+        case .done: "Log terbaca"
+        case .failed: "Gagal"
+        }
+    }
+
+    /// Progres 0…1 (0 bila target tidak diketahui → UI pakai ProgressView).
+    var progress: Double {
+        expected <= 0 ? 0 : min(1, Double(received) / Double(expected))
+    }
+}
+
 enum TransportKind: String, CaseIterable, Identifiable {
     case bluetooth, wifi, serial
     var id: String { rawValue }
@@ -197,6 +240,13 @@ final class AppViewModel: ObservableObject {
     /// Hasil verifikasi terakhir: diff edit vs baca ulang cal_t.
     @Published var paramDiffs: [ParamDiff] = []
 
+    // data logger (Fase 4)
+    @Published var loggerState = LoggerReadState()
+    /// Sampel `log_t` hasil baca terakhir (urut seperti di payload ECU).
+    @Published var loggerRecords: [LogRecord] = []
+    /// Mode baud cepat 460800 (`150d;1`) — hanya USB Serial (spec bagian 8.1).
+    @Published var loggerFastBaud = false
+
     // riwayat AFR utk grafik Live (60 dtk terakhir, tick 250 ms)
     @Published var afrHistory = AfrHistory()
 
@@ -216,6 +266,16 @@ final class AppViewModel: ObservableObject {
     // parameter (Fase 3)
     private var paramReadActive = false
     private var paramReadSeq = 0
+
+    // data logger (Fase 4)
+    private var loggerReadActive = false
+    private var loggerReadSeq = 0
+    /// Penunggu balasan `9505` (ukuran log — satuan belum terdokumentasi).
+    private var logSizeCont: CheckedContinuation<Int?, Never>?
+    /// Penunggu payload `#B3#…*eE*` (end-marker, kelipatan 28).
+    private var logCont: CheckedContinuation<[UInt8]?, Never>?
+    private let logAssembler = BulkAssembler()
+    private var logAssemblerActive = false
 
     private var tickTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -256,6 +316,8 @@ final class AppViewModel: ObservableObject {
         errorMessage = nil
         resetMapState()
         resetParamState()
+        resetLoggerState()
+        loggerFastBaud = false   // pipe baru selalu mulai di 57600
 
         guard let pipe = makePipe() else { return }
         self.pipe = pipe
@@ -290,6 +352,23 @@ final class AppViewModel: ObservableObject {
 
     func disconnect() {
         manualDisconnect = true
+        // Mode cepat aktif → suruh ECU kembali ke 57600 (150d;0) dulu, dan
+        // beri waktu frame turun di 460800 sebelum port ditutup. Tanpa ini ECU
+        // nyangkut di 460800 sampai restart (host baru akan pakai 57600).
+        if loggerFastBaud, pipe != nil {
+            sendFrames([LoggerFrames.baudNormal()])
+            loggerFastBaud = false
+            appendLog(.info, "ECU kembali baud normal (150d;0) sebelum disconnect…")
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                self?.finishDisconnect()
+            }
+            return
+        }
+        finishDisconnect()
+    }
+
+    private func finishDisconnect() {
         tickTask?.cancel()
         reconnectTask?.cancel()
         reconnectAttempt = 0
@@ -390,6 +469,12 @@ final class AppViewModel: ObservableObject {
             handleBulkBytes(data)
             return
         }
+        // Jalur log (Fase 4): pengumpul end-marker `#B3#…*eE*` — biner mentah,
+        // jangan dilewatkan ke LineSplitter.
+        if logAssemblerActive {
+            handleLogBytes(data)
+            return
+        }
         let lines = splitter.feed(data)
         guard !lines.isEmpty else { return }
         let now = nowMs()
@@ -405,6 +490,14 @@ final class AppViewModel: ObservableObject {
                 crcCont = nil
                 pending.resume(returning: BulkParser.parseCrcReply(line))
             }
+            // Balasan ukuran log "9505;…" (satuan belum terdokumentasi) ->
+            // lengkapi penunggu; parse gagal tetap membangunkan (lanjut baca).
+            if reply.code == Opcodes.BulkReply.SEND_LOG_SIZE,
+               let pending = logSizeCont
+            {
+                logSizeCont = nil
+                pending.resume(returning: LoggerParser.parseSizeReply(line))
+            }
             txs += session.onRxLine(line, nowMs: now)
             if reply.isTelemetry, let t = TelemetryParser.parse(line) {
                 telemetry = t
@@ -416,8 +509,10 @@ final class AppViewModel: ObservableObject {
         if !txs.isEmpty { sendFrames(txs) }
 
         // AUTO-READ sekali per sesi, begitu streaming (A603 pertama) — port Android.
-        // Ditunda bila sesi parameter sedang berjalan (flag belum di-set ulang).
-        if !mapAutoReadDone, !mapReadActive, !paramReadActive, session.state == .streaming {
+        // Ditunda bila sesi parameter/logger sedang berjalan (flag belum di-set ulang).
+        if !mapAutoReadDone, !mapReadActive, !paramReadActive, !loggerReadActive,
+           session.state == .streaming
+        {
             mapAutoReadDone = true
             appendLog(.info, "Streaming aktif — baca peta otomatis (cal + map)")
             requestMapRead()
@@ -440,6 +535,26 @@ final class AppViewModel: ObservableObject {
                 mapState.received = got
                 mapState.expected = exp
             }
+        }
+    }
+
+    /// Salurkan byte saat pengumpulan log aktif; lengkapi penunggu saat
+    /// end marker `*eE*` tercapai pada posisi sejajar kelipatan 28.
+    private func handleLogBytes(_ data: [UInt8]) {
+        for result in logAssembler.feed(data) {
+            guard case .complete(let kind, let payload) = result, kind == .log else { continue }
+            logAssemblerActive = false
+            logAssembler.reset()
+            appendLog(.info, "Payload log lengkap: \(payload.count) byte")
+            let cont = logCont
+            logCont = nil
+            cont?.resume(returning: payload)
+            return
+        }
+        // Progres byte utk UI (received; target dari balasan 9505 bila terparse).
+        let got = logAssembler.received
+        if loggerState.received != got {
+            loggerState.received = got
         }
     }
 
@@ -545,11 +660,24 @@ final class AppViewModel: ObservableObject {
         paramDiffs = []
     }
 
+    /// Reset seluruh state logger (connect — sesi baru, data lama dibuang).
+    private func resetLoggerState() {
+        cancelBulkWaiters()
+        loggerReadSeq += 1     // batalkan sesi baca yang sedang berjalan
+        loggerReadActive = false
+        loggerState = LoggerReadState()
+        loggerRecords = []
+    }
+
     /// Lepas penunggu async agar tidak menggantung saat koneksi putus.
     private func cancelBulkWaiters() {
         bulkReceiver.cancel()
         if let c = crcCont { crcCont = nil; c.resume(returning: nil) }
         if let c = bulkCont { bulkCont = nil; c.resume(returning: nil) }
+        if let c = logSizeCont { logSizeCont = nil; c.resume(returning: nil) }
+        if let c = logCont { logCont = nil; c.resume(returning: nil) }
+        logAssemblerActive = false
+        logAssembler.reset()
     }
 
     /// Mulai sesi baca peta (sekali jalan pada satu waktu).
@@ -561,6 +689,10 @@ final class AppViewModel: ObservableObject {
         guard !mapReadActive else { return }
         guard !paramReadActive else {
             appendLog(.info, "Baca parameter masih berjalan — tunggu selesai dulu")
+            return
+        }
+        guard !loggerReadActive else {
+            appendLog(.info, "Baca log masih berjalan — tunggu selesai dulu")
             return
         }
         startMapRead()
@@ -737,6 +869,10 @@ final class AppViewModel: ObservableObject {
             appendLog(.info, "Baca peta masih berjalan — tunggu selesai dulu")
             return
         }
+        guard !loggerReadActive else {
+            appendLog(.info, "Baca log masih berjalan — tunggu selesai dulu")
+            return
+        }
         startParamRead()
     }
 
@@ -808,7 +944,7 @@ final class AppViewModel: ObservableObject {
             appendLog(.info, "Belum tersambung — tulis dibatalkan")
             return
         }
-        guard !paramReadActive, !mapReadActive else {
+        guard !paramReadActive, !mapReadActive, !loggerReadActive else {
             appendLog(.info, "Masih ada sesi baca berjalan — tunggu selesai dulu")
             return
         }
@@ -888,6 +1024,235 @@ final class AppViewModel: ObservableObject {
         let ok = paramDiffs.filter(\.isOk).count
         appendLog(.info, "Verifikasi parameter: \(ok)/\(paramDiffs.count) cocok dengan ECU")
         resumeLive(wasLive)
+    }
+
+    // ----------------------------------------------------------- data logger
+
+    /// Mulai sesi baca data logger (sekali jalan pada satu waktu).
+    func requestLoggerRead() {
+        guard isConnected else {
+            appendLog(.info, "Tidak tersambung — baca log butuh koneksi")
+            return
+        }
+        guard !loggerReadActive else { return }
+        guard !mapReadActive, !paramReadActive else {
+            appendLog(.info, "Baca peta/parameter masih berjalan — tunggu selesai dulu")
+            return
+        }
+        startLoggerRead()
+    }
+
+    private func startLoggerRead() {
+        loggerReadActive = true
+        loggerReadSeq += 1
+        let seq = loggerReadSeq
+        Task { @MainActor [weak self] in
+            await self?.runLoggerRead(seq: seq)
+            // hanya task SESI TERAKHIR yang boleh melepas flag
+            guard let self, self.loggerReadSeq == seq else { return }
+            self.loggerReadActive = false
+        }
+    }
+
+    /// Alur baca logger (spec bagian 7.1):
+    ///  1. keluar live dulu (160B) + drain — telemetri A603 dilarang nimpa payload biner;
+    ///  2. TX `1505` → tunggu `9505;…` (4 dtk, satuan belum terdokumentasi —
+    ///     gagal parse bukan penghalang, hanya untuk progres UI);
+    ///  3. TX `166F` → `#B3#` + payload kelipatan 28 + `*eE*` (end-marker,
+    ///     timeout 20 dtk) → `LoggerParser.parseRecords`;
+    ///  4. CRC_LOG = STM32CRC(payload) dihitung lokal (docs tanpa nilai acuan ECU);
+    ///  5. kembali live bila sebelumnya sedang live.
+    private func runLoggerRead(seq: Int) async {
+        let wasLive = session.state == .streaming || session.state == .liveRequested
+        loggerState = LoggerReadState(phase: .askingSize)
+        loggerRecords = []
+        if wasLive {
+            sendFrames(session.stopLive(nowMs: nowMs()))
+            syncStatus()
+            try? await Task.sleep(nanoseconds: 400_000_000)  // drain sisa frame live
+        }
+        guard loggerReadSeq == seq else { return }
+
+        // (2) ukuran log
+        appendLog(.info, "Minta ukuran log (1505)…")
+        let size = await waitLogSizeReply(timeoutMs: 4000)
+        guard loggerReadSeq == seq else { return }
+        if let size {
+            loggerState.sizeReply = size
+            if size > 0, size % BulkSizes.log == 0 { loggerState.expected = size }
+            appendLog(.info, "Balasan ukuran log (9505): \(size) — satuan belum terdokumentasi")
+        } else {
+            appendLog(.info, "Balasan 9505 tidak diterima/tak terparse — lanjut baca data")
+        }
+
+        // (3) payload log
+        loggerState.phase = .reading
+        appendLog(.info, "Minta data log (166F)…")
+        guard let payload = await requestLogData(timeoutMs: 20_000) else {
+            guard loggerReadSeq == seq else { return }
+            failLoggerRead("Timeout / koneksi terputus — ECU tidak kirim payload log (#B3# … *eE*)")
+            resumeLive(wasLive)
+            return
+        }
+        guard loggerReadSeq == seq else { return }
+
+        guard let records = LoggerParser.parseRecords(payload) else {
+            failLoggerRead("Payload log tidak valid (\(payload.count) byte — bukan kelipatan 28)")
+            resumeLive(wasLive)
+            return
+        }
+
+        // (4) CRC lokal (docs: CRC_LOG = STM32CRC(payload); tanpa nilai acuan ECU)
+        let crc = String(format: "%08X", UInt32(bitPattern: Crc32Stm32.compute(payload)))
+        let sizeReply = loggerState.sizeReply
+        loggerState = LoggerReadState(
+            phase: .done,
+            received: payload.count,
+            expected: payload.count,
+            sizeReply: sizeReply,
+            recordCount: records.count,
+            crcLocal: crc,
+            readAtMs: nowMs()
+        )
+        loggerRecords = records
+        if records.isEmpty {
+            appendLog(.info, "Logger ECU kosong — 0 sampel (payload \(payload.count) byte)")
+        } else {
+            appendLog(.info, "Log terbaca: \(records.count) sampel · \(payload.count) byte · CRC lokal \(crc)")
+        }
+
+        // (5) kembali live
+        resumeLive(wasLive)
+    }
+
+    /// TX `1505`, tunggu balasan `9505;…` dengan timeout.
+    /// Kembali nil bila timeout — ukuran hanya pelengkap (progres/UI).
+    private func waitLogSizeReply(timeoutMs: Int64) async -> Int? {
+        await withCheckedContinuation { (cont: CheckedContinuation<Int?, Never>) in
+            logSizeCont = cont
+            sendFrames([LoggerFrames.requestSize()])
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutMs) * 1_000_000)
+                if let pending = self.logSizeCont {
+                    self.logSizeCont = nil
+                    pending.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// TX `166F`, tunggu payload end-marker `#B3#…*eE*` (timeout 20 dtk —
+    /// payload TIDAK berukuran pasti; 57600 baud ≈ 5,7 KB/s).
+    private func requestLogData(timeoutMs: Int64) async -> [UInt8]? {
+        splitter.reset()             // buang sisa baris live terpotong
+        logAssembler.reset()
+        logAssemblerActive = true    // siap terima SEBELUM TX supaya byte awal nggak kelewat
+        loggerState.received = 0
+        let payload: [UInt8]? = await withCheckedContinuation { (cont: CheckedContinuation<[UInt8]?, Never>) in
+            logCont = cont
+            sendFrames([LoggerFrames.requestData()])
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutMs) * 1_000_000)
+                if let pending = self.logCont {
+                    self.logCont = nil
+                    self.logAssemblerActive = false
+                    self.logAssembler.reset()
+                    pending.resume(returning: nil)
+                }
+            }
+        }
+        logAssemblerActive = false
+        logAssembler.reset()
+        return payload
+    }
+
+    private func failLoggerRead(_ message: String) {
+        loggerState.phase = .failed
+        loggerState.error = message
+        appendLog(.info, "Baca log gagal: \(message)")
+    }
+
+    /// `1632` RESET_LOGGER — menghapus data logger di ECU (DESTRUKTIF;
+    /// UI selalu menampilkan konfirmasi sebelum memanggil ini).
+    func resetLogger() {
+        guard isConnected else {
+            appendLog(.info, "Belum tersambung — reset logger dibatalkan")
+            return
+        }
+        guard !loggerReadActive, !mapReadActive, !paramReadActive else {
+            appendLog(.info, "Masih ada sesi baca berjalan — tunggu selesai dulu")
+            return
+        }
+        sendFrames([LoggerFrames.reset()])
+        appendLog(.info, "Reset logger ECU (1632) — data logger di ECU dihapus")
+    }
+
+    /// Baud cepat logger 460800 (`150d;1`) — HANYA USB Serial.
+    ///
+    /// BT/WiFi ECU tetap 57600 (modul di ECU tidak ikut pindah) — memaksa
+    /// 460800 lewat transport itu akan memutus link (spec id/integration.md
+    /// baris 248: 460800 lewat SPP ditolak di v1). Serial: frame `150d;1`
+    /// dulu di 57600, lalu host pindah baud via ioctl IOSSIOSPEED (sleep
+    /// 200 ms — spec bagian 11); kembali dengan `150d;0` + 57600.
+    func setLoggerFastBaud(_ on: Bool) {
+        guard isConnected else { return }
+        guard transportKind == .serial else {
+            appendLog(.info, "Mode 460800 hanya untuk USB Serial — BT/WiFi tetap di 57600")
+            return
+        }
+        guard !loggerReadActive, !mapReadActive, !paramReadActive else {
+            appendLog(.info, "Masih ada sesi baca berjalan — tunggu selesai dulu")
+            return
+        }
+        guard let serial = pipe as? SerialTransport else { return }
+        guard on != loggerFastBaud else { return }
+
+        // flag = status ECU (untuk revert saat disconnect) — langsung di-set
+        loggerFastBaud = on
+        sendFrames([on ? LoggerFrames.baudFast() : LoggerFrames.baudNormal()])
+        appendLog(.info, on ? "Mode logger cepat: ECU 460800 (150d;1)" : "Baud normal: ECU 57600 (150d;0)")
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 200_000_000)  // spec: sleep 200 ms
+            guard let self else { return }
+            if serial.setBaud(on ? 460800 : 57600) {
+                self.appendLog(.info, "Baud host serial → \(on ? 460800 : 57600)")
+            } else {
+                self.appendLog(.info, "Gagal ganti baud host (ioctl) — bila ECU sudah pindah baud, restart ECU / reconnect")
+            }
+        }
+    }
+
+    /// Simpan data logger terakhir sebagai CSV (NSSavePanel).
+    func exportLoggerCSV() {
+        guard !loggerRecords.isEmpty else {
+            appendLog(.info, "Belum ada log untuk diekspor — baca log dulu")
+            return
+        }
+        let csv = LoggerCSV.build(records: loggerRecords)
+        let count = loggerRecords.count
+        let panel = NSSavePanel()
+        panel.title = "Export Data Logger"
+        panel.nameFieldStringValue = "juken_log_\(Self.csvTimestamp()).csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            Task { @MainActor [weak self] in
+                guard response == .OK, let url = panel.url else { return }
+                do {
+                    try Data(csv.utf8).write(to: url, options: .atomic)
+                    self?.appendLog(.info, "CSV disimpan: \(url.lastPathComponent) (\(count) sampel)")
+                } catch {
+                    self?.appendLog(.info, "Gagal simpan CSV: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private static func csvTimestamp() -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd_HHmmss"
+        return f.string(from: Date())
     }
 
     // ------------------------------------------------------------ tulis peta

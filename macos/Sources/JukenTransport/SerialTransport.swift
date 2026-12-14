@@ -20,11 +20,16 @@ public struct SerialPortDescriptor: Identifiable, Equatable, Sendable {
 /// Transport USB serial (POSIX termios) — setara ReliableSerialPort app Windows
 /// (8N1, DTR on, spec bagian 8.1). Driver CH340/PL2303 bawaan macOS modern.
 ///
-/// Default baud 57600 (baud normal ECU); mode logger 460800 lewat frame `150d;1`
-/// (Phase: switch baud akan ditambahkan saat fitur logger masuk).
+/// Default baud 57600 (baud normal ECU); mode logger cepat 460800 lewat frame
+/// `150d;1` + `setBaud(460800)` (ioctl `IOSSIOSPEED` — Darwin tidak punya
+/// `B460800`), kembali dengan `150d;0` + `setBaud(57600)` (spec bagian 8.1).
 public final class SerialTransport: BytePipe, @unchecked Sendable {
     public let path: String
-    public let baud: UInt32
+    /// Baud saat ini (berubah lewat `setBaud` — mode logger cepat).
+    public var baud: UInt32 {
+        lock.lock(); defer { lock.unlock() }
+        return currentBaud
+    }
 
     public var endpointLabel: String { path.replacingOccurrences(of: "/dev/", with: "") }
     public var onBytes: (([UInt8]) -> Void)?
@@ -37,10 +42,46 @@ public final class SerialTransport: BytePipe, @unchecked Sendable {
     private var fd: Int32 = -1
     private var running = false
     private var readThread: Thread?
+    private var currentBaud: UInt32
 
     public init(path: String, baud: UInt32 = 57600) {
         self.path = path
-        self.baud = baud
+        self.currentBaud = baud
+    }
+
+    /// `_IOW('T', 2, speed_t)` — Darwin `IOSSIOSPEED`, memaksa baud arbitrer
+    /// (mis. 460800) lewat ioctl. Macro ini tidak ter-import ke Swift,
+    /// jadi dikonstantakan: IOC_IN(0x80000000) | 'T'(0x54)<<8 | 2 |
+    /// sizeof(speed_t)=8 << 16. `speed_t` Darwin = `unsigned long` (8 byte).
+    private static let iossiospeed: UInt = 0x8008_5402
+
+    /// Ganti baud port yang sedang terbuka tanpa membuka ulang.
+    ///
+    /// 460800 (mode logger) via ioctl `IOSSIOSPEED`; baud standar via termios
+    /// (`cfsetispeed/cfsetospeed` + `tcsetattr`) yang menimpa setting sebelumnya.
+    /// - Returns: false bila port belum terhubung / ioctl termios gagal.
+    public func setBaud(_ rate: UInt32) -> Bool {
+        lock.lock()
+        let handle = fd
+        lock.unlock()
+        guard handle >= 0, stateBox.get == .connected else { return false }
+
+        if rate == 460800 {
+            var speed = UInt(rate)   // speed_t = unsigned long (8 byte di Darwin)
+            guard ioctl(handle, Self.iossiospeed, &speed) == 0 else { return false }
+        } else {
+            var tio = termios()
+            guard tcgetattr(handle, &tio) == 0 else { return false }
+            let s = Self.speedConstant(for: rate)
+            cfsetispeed(&tio, s)
+            cfsetospeed(&tio, s)
+            guard tcsetattr(handle, TCSANOW, &tio) == 0 else { return false }
+        }
+
+        lock.lock()
+        currentBaud = rate
+        lock.unlock()
+        return true
     }
 
     // -------------------------------------------------------------- discovery
